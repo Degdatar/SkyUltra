@@ -94,6 +94,22 @@ void ClearActorPreviews() noexcept;
 void NotifyNewGameCharacterSession() noexcept;
 void NotifyLoadedGameCharacterSession() noexcept;
 void InvalidatePlayerPortraitCache(bool delete_disk_cache = false);
+
+struct PreviewCacheInventory {
+    std::size_t item_ram_entries{};
+    std::size_t actor_ram_entries{};
+    std::size_t active_preview_stages{};
+    std::size_t pending_exports{};
+    std::size_t pending_workers{};
+    bool disk_scanned{};
+    std::size_t item_disk_files{};
+    std::uint64_t item_disk_bytes{};
+    std::size_t actor_disk_files{};
+    std::uint64_t actor_disk_bytes{};
+};
+[[nodiscard]] PreviewCacheInventory GetPreviewCacheInventory(bool scan_disk = false);
+[[nodiscard]] std::size_t ClearItemThumbnailCaches(bool clear_disk = true);
+[[nodiscard]] std::size_t ClearActorThumbnailCaches(bool clear_disk = true);
 // Captures the requested camera/pose on the render thread, then writes a
 // transparent PNG asynchronously. The host chooses a unique filename.
 using ActorPreviewSaveCallback = std::function<void(bool, std::string)>;

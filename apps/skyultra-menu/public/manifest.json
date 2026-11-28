@@ -77,7 +77,11 @@
       "ui.manageModRuntime",
       "ui.clearBridgeLog",
       "ui.setModViewState",
-      "ui.evalInView"
+      "ui.evalInView",
+      "ui.recoverInputState",
+      "ui.manageCaches",
+      "ui.inspectForm",
+      "ui.getRuntimeLogTail"
     ]
   }
 }

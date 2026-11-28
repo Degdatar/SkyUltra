@@ -10,6 +10,7 @@
 
 #include <SKSE/SKSE.h>
 #include <RE/A/Actor.h>
+#include <RE/A/AlchemyItem.h>
 #include <RE/B/BGSColorForm.h>
 #include <RE/B/BGSHeadPart.h>
 #include <RE/B/BGSSaveLoadManager.h>
@@ -48,7 +49,11 @@
 #include <RE/T/TESRace.h>
 #include <RE/T/TESModel.h>
 #include <RE/T/TESModelTextureSwap.h>
+#include <RE/T/TESAmmo.h>
+#include <RE/T/TESObjectARMA.h>
 #include <RE/T/TESObjectARMO.h>
+#include <RE/T/TESObjectBOOK.h>
+#include <RE/T/TESObjectWEAP.h>
 #include <RE/U/UI.h>
 #include <RE/RTTI.h>
 
@@ -205,6 +210,12 @@ struct DrawPacket {
     D3D11_BLEND source_blend{D3D11_BLEND_SRC_ALPHA};
     D3D11_BLEND destination_blend{D3D11_BLEND_INV_SRC_ALPHA};
     DirectX::XMFLOAT3 sort_center{};
+    DirectX::XMFLOAT3 bound_min{FLT_MAX, FLT_MAX, FLT_MAX};
+    DirectX::XMFLOAT3 bound_max{-FLT_MAX, -FLT_MAX, -FLT_MAX};
+    DirectX::XMFLOAT3 bound_sphere_center{};
+    float bound_sphere_radius{};
+    bool has_exact_bounds{};
+    bool has_sphere_bound{};
     bool skinned{};
     bool has_uv{};
     bool has_normal{};
@@ -227,12 +238,14 @@ struct SceneSnapshot {
     bool item_preview{};
     bool ignore_world_fade{};
     bool bind_pose{};
+    bool has_item_bounds{};
     DirectX::XMFLOAT3 center{};
     DirectX::XMFLOAT3 head{};
     float radius{96.0F};
     float portrait_radius{32.0F};
     float facing_yaw{};
     float portrait_yaw{};
+    float item_roll{};
     std::uint32_t reference_id{};
     std::size_t skipped{};
     std::size_t filtered_effects{};
@@ -332,6 +345,35 @@ bool Finite(const XMFLOAT4X4& matrix)
 {
     for (const auto& row : matrix.m) for (float value : row) if (!std::isfinite(value)) return false;
     return true;
+}
+
+float HalfToFloat(std::uint16_t bits) noexcept
+{
+    const std::uint32_t sign = static_cast<std::uint32_t>(bits & 0x8000U) << 16U;
+    const std::uint32_t exp = (bits & 0x7C00U) >> 10U;
+    const std::uint32_t frac = bits & 0x03FFU;
+    std::uint32_t out_bits{};
+    if (exp == 0U) {
+        if (frac == 0U) {
+            out_bits = sign;
+        } else {
+            std::uint32_t mant = frac;
+            int e = -14;
+            while ((mant & 0x0400U) == 0U) {
+                mant <<= 1U;
+                --e;
+            }
+            mant &= 0x03FFU;
+            out_bits = sign | (static_cast<std::uint32_t>(e + 127) << 23U) | (mant << 13U);
+        }
+    } else if (exp == 31U) {
+        out_bits = sign | 0x7F800000U | (frac << 13U);
+    } else {
+        out_bits = sign | ((exp + 112U) << 23U) | (frac << 13U);
+    }
+    float result{};
+    std::memcpy(&result, &out_bits, sizeof(result));
+    return result;
 }
 
 float MaterialNumber(float value, float fallback, float low, float high)
@@ -802,7 +844,8 @@ bool FillPacket(DrawPacket& packet, RE::BSGeometry* geometry,
     std::uint32_t triangles, const RE::NiTransform& root_inverse,
     const std::vector<DirectX::XMFLOAT4>& dynamic_positions, PreviewPose& pose, bool ignore_world_fade,
     RE::NiAVObject* root, const RE::NiSkinPartition::Partition* partition = nullptr,
-    std::vector<RE::NiPointer<RE::NiTexture>>* retained_textures = nullptr)
+    std::vector<RE::NiPointer<RE::NiTexture>>* retained_textures = nullptr,
+    bool compute_item_bounds = false)
 {
     if (buffers == nullptr || vertex_count == 0 || vertex_count > kMaxVertices ||
         triangles == 0 || triangles > kMaxTriangles) return false;
@@ -917,6 +960,172 @@ bool FillPacket(DrawPacket& packet, RE::BSGeometry* geometry,
     if (!dynamic_positions.empty()) {
         if (dynamic_positions.size() < vertex_count) return false;
         packet.dynamic_positions.assign(dynamic_positions.begin(), dynamic_positions.begin() + vertex_count);
+    }
+    if (compute_item_bounds) {
+        const auto expand_point = [&](const DirectX::XMVECTOR& pt) noexcept {
+            const float x = DirectX::XMVectorGetX(pt);
+            const float y = DirectX::XMVectorGetY(pt);
+            const float z = DirectX::XMVectorGetZ(pt);
+            if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
+                std::abs(x) >= 1.0e6F || std::abs(y) >= 1.0e6F || std::abs(z) >= 1.0e6F) {
+                return;
+            }
+            packet.bound_min.x = std::min(packet.bound_min.x, x);
+            packet.bound_min.y = std::min(packet.bound_min.y, y);
+            packet.bound_min.z = std::min(packet.bound_min.z, z);
+            packet.bound_max.x = std::max(packet.bound_max.x, x);
+            packet.bound_max.y = std::max(packet.bound_max.y, y);
+            packet.bound_max.z = std::max(packet.bound_max.z, z);
+            packet.has_exact_bounds = true;
+        };
+        const bool has_cpu_positions = !packet.dynamic_positions.empty() ||
+            (buffers->rawVertexData != nullptr && (packet.full_precision ? packet.stride >= 12U : packet.stride >= 8U));
+        if (has_cpu_positions) {
+            const DirectX::XMMATRIX rigid_world = DirectX::XMLoadFloat4x4(&packet.world);
+            const auto* raw_verts = buffers->rawVertexData;
+            const auto skin_bone_count = (packet.skinned && skin != nullptr && skin->skinData != nullptr)
+                ? skin->skinData->GetBoneCount()
+                : 0U;
+            const bool use_explicit_skin = packet.skinned && packet.skin_vertices != nullptr &&
+                packet.skin_vertices->size() >= vertex_count;
+            const bool use_packed_skin = packet.skinned && !use_explicit_skin &&
+                raw_verts != nullptr && packet.skin_offset + 12U <= packet.stride;
+            for (std::uint32_t v = 0; v < vertex_count; ++v) {
+                float vx{};
+                float vy{};
+                float vz{};
+                if (!packet.dynamic_positions.empty()) {
+                    const auto& dyn = packet.dynamic_positions[v];
+                    vx = dyn.x;
+                    vy = dyn.y;
+                    vz = dyn.z;
+                } else {
+                    const auto* vbase = raw_verts + static_cast<std::size_t>(v) * packet.stride;
+                    if (packet.full_precision) {
+                        float pos[3]{};
+                        std::memcpy(pos, vbase, sizeof(pos));
+                        vx = pos[0];
+                        vy = pos[1];
+                        vz = pos[2];
+                    } else {
+                        std::uint16_t half_pos[3]{};
+                        std::memcpy(half_pos, vbase, sizeof(half_pos));
+                        vx = HalfToFloat(half_pos[0]);
+                        vy = HalfToFloat(half_pos[1]);
+                        vz = HalfToFloat(half_pos[2]);
+                    }
+                }
+                if (!std::isfinite(vx) || !std::isfinite(vy) || !std::isfinite(vz)) {
+                    continue;
+                }
+                const auto pos_vec = DirectX::XMVectorSet(vx, vy, vz, 1.0F);
+                if (!packet.skinned) {
+                    expand_point(DirectX::XMVector3TransformCoord(pos_vec, rigid_world));
+                } else if (use_explicit_skin || use_packed_skin) {
+                    float w[4]{};
+                    std::uint32_t idx[4]{};
+                    if (use_explicit_skin) {
+                        const auto& sv = (*packet.skin_vertices)[v];
+                        for (unsigned k = 0; k < 4U; ++k) {
+                            w[k] = sv.weights[k];
+                            idx[k] = sv.indices[k];
+                        }
+                    } else {
+                        const auto* sbase = raw_verts + static_cast<std::size_t>(v) * packet.stride + packet.skin_offset;
+                        std::uint16_t hw[4]{};
+                        std::memcpy(hw, sbase, sizeof(hw));
+                        for (unsigned k = 0; k < 4U; ++k) {
+                            w[k] = HalfToFloat(hw[k]);
+                            idx[k] = sbase[8U + k];
+                        }
+                    }
+                    const float w_sum = w[0] + w[1] + w[2] + w[3];
+                    if (std::isfinite(w_sum) && w_sum > 0.00001F) {
+                        DirectX::XMVECTOR skinned_pos = DirectX::XMVectorZero();
+                        for (unsigned k = 0; k < 4U; ++k) {
+                            const float wk = w[k] / w_sum;
+                            if (wk <= 0.0F) continue;
+                            const auto bi = idx[k] < kMaxBones && (skin_bone_count == 0U || idx[k] < skin_bone_count)
+                                ? idx[k]
+                                : 0U;
+                            const auto bmat = DirectX::XMLoadFloat4x4(&packet.bones[bi]);
+                            skinned_pos = DirectX::XMVectorAdd(skinned_pos,
+                                DirectX::XMVectorScale(DirectX::XMVector3TransformCoord(pos_vec, bmat), wk));
+                        }
+                        expand_point(skinned_pos);
+                    } else {
+                        expand_point(DirectX::XMVector3TransformCoord(pos_vec, rigid_world));
+                    }
+                } else {
+                    expand_point(DirectX::XMVector3TransformCoord(pos_vec, rigid_world));
+                }
+            }
+        }
+        if (!packet.has_exact_bounds) {
+            if (packet.skinned && skin != nullptr && skin->skinData != nullptr && skin->bones != nullptr) {
+                const auto bone_count = std::min<std::uint32_t>(
+                    skin->skinData->GetBoneCount(), static_cast<std::uint32_t>(kMaxBones));
+                for (std::uint32_t bone = 0; bone < bone_count; ++bone) {
+                    const auto& bb = skin->skinData->GetBoneDataBound(bone);
+                    if (!std::isfinite(bb.center.x) || !std::isfinite(bb.center.y) || !std::isfinite(bb.center.z) ||
+                        !std::isfinite(bb.radius) || bb.radius <= 0.0F) {
+                        continue;
+                    }
+                    const auto bmat = DirectX::XMLoadFloat4x4(&packet.bones[bone]);
+                    const auto world_c = DirectX::XMVector3TransformCoord(
+                        DirectX::XMVectorSet(bb.center.x, bb.center.y, bb.center.z, 1.0F), bmat);
+                    const float max_scale = std::max({
+                        DirectX::XMVectorGetX(DirectX::XMVector3Length(bmat.r[0])),
+                        DirectX::XMVectorGetX(DirectX::XMVector3Length(bmat.r[1])),
+                        DirectX::XMVectorGetX(DirectX::XMVector3Length(bmat.r[2]))
+                    });
+                    const float sr = bb.radius * (std::isfinite(max_scale) && max_scale > 0.0001F ? max_scale : 1.0F);
+                    const float cx = DirectX::XMVectorGetX(world_c);
+                    const float cy = DirectX::XMVectorGetY(world_c);
+                    const float cz = DirectX::XMVectorGetZ(world_c);
+                    if (std::isfinite(cx) && std::isfinite(cy) && std::isfinite(cz) && std::isfinite(sr) && sr > 0.0F) {
+                        expand_point(DirectX::XMVectorSet(cx - sr, cy - sr, cz - sr, 1.0F));
+                        expand_point(DirectX::XMVectorSet(cx + sr, cy + sr, cz + sr, 1.0F));
+                    }
+                }
+            } else {
+                const auto world_mat = DirectX::XMLoadFloat4x4(&packet.world);
+                const auto& mb = geometry->GetModelData().modelBound;
+                if (std::isfinite(mb.center.x) && std::isfinite(mb.center.y) && std::isfinite(mb.center.z) &&
+                    std::isfinite(mb.radius) && mb.radius > 0.0F) {
+                    const auto wc = DirectX::XMVector3TransformCoord(
+                        DirectX::XMVectorSet(mb.center.x, mb.center.y, mb.center.z, 1.0F), world_mat);
+                    const float max_scale = std::max({
+                        DirectX::XMVectorGetX(DirectX::XMVector3Length(world_mat.r[0])),
+                        DirectX::XMVectorGetX(DirectX::XMVector3Length(world_mat.r[1])),
+                        DirectX::XMVectorGetX(DirectX::XMVector3Length(world_mat.r[2]))
+                    });
+                    const float sr = mb.radius * (std::isfinite(max_scale) && max_scale > 0.0001F ? max_scale : 1.0F);
+                    const float cx = DirectX::XMVectorGetX(wc);
+                    const float cy = DirectX::XMVectorGetY(wc);
+                    const float cz = DirectX::XMVectorGetZ(wc);
+                    if (std::isfinite(cx) && std::isfinite(cy) && std::isfinite(cz) && std::isfinite(sr) && sr > 0.0F) {
+                        packet.bound_sphere_center = {cx, cy, cz};
+                        packet.bound_sphere_radius = sr;
+                        packet.has_sphere_bound = true;
+                    }
+                } else {
+                    const auto& wb = geometry->worldBound;
+                    if (std::isfinite(wb.center.x) && std::isfinite(wb.center.y) && std::isfinite(wb.center.z) &&
+                        std::isfinite(wb.radius) && wb.radius > 0.0F) {
+                        const auto lc = root_inverse * wb.center;
+                        const float sr = wb.radius * (std::isfinite(root_inverse.scale) && std::abs(root_inverse.scale) > 0.0001F
+                            ? std::abs(root_inverse.scale)
+                            : 1.0F);
+                        if (std::isfinite(lc.x) && std::isfinite(lc.y) && std::isfinite(lc.z) && std::isfinite(sr) && sr > 0.0F) {
+                            packet.bound_sphere_center = {lc.x, lc.y, lc.z};
+                            packet.bound_sphere_radius = sr;
+                            packet.has_sphere_bound = true;
+                        }
+                    }
+                }
+            }
+        }
     }
     CaptureMaterial(packet, geometry, ignore_world_fade, retained_textures);
     return true;
@@ -1052,7 +1261,7 @@ void CollectGeometry(RE::NiAVObject* object, RE::NiAVObject* root,
                 // geometry. Reuse it only when both vertex/index domains match.
                 if (buffers == nullptr && count == 1 && part.vertices == full_vertex_count &&
                     part.triangles == shape_data.triangleCount) buffers = geometry->GetGeometryRuntimeData().rendererData;
-                if (part.strips == 0 && FillPacket(packet, geometry, buffers, full_vertex_count, part.triangles, inverse, positions, pose, scene.ignore_world_fade, root, &part, retained_textures)) {
+                if (part.strips == 0 && FillPacket(packet, geometry, buffers, full_vertex_count, part.triangles, inverse, positions, pose, scene.ignore_world_fade, root, &part, retained_textures, scene.item_preview)) {
                     if(scene.item_preview)packet.shape_name=geometry->name.c_str();
                     scene.packets.push_back(std::move(packet));
                 } else ++scene.skipped;
@@ -1060,7 +1269,7 @@ void CollectGeometry(RE::NiAVObject* object, RE::NiAVObject* root,
         } else {
             DrawPacket packet;
             if (FillPacket(packet, geometry, geometry->GetGeometryRuntimeData().rendererData,
-                    full_vertex_count, shape_data.triangleCount, inverse, positions, pose, scene.ignore_world_fade, root, nullptr, retained_textures)) {
+                    full_vertex_count, shape_data.triangleCount, inverse, positions, pose, scene.ignore_world_fade, root, nullptr, retained_textures, scene.item_preview)) {
                 if(scene.item_preview)packet.shape_name=geometry->name.c_str();
                 scene.packets.push_back(std::move(packet));
             } else ++scene.skipped;
@@ -1245,8 +1454,9 @@ void UpdatePrivateItem(RE::NiAVObject* object,const RE::NiTransform& parent,unsi
 {
     if(!object||depth>128)return;
     // Update this clone's transforms/bounds without advancing controllers or
-    // registering collisions/lights. It never enters the game world.
-    object->world=parent*object->local;
+    // registering collisions/lights. At depth 0 keep object->world == parent so
+    // descendants match RootLocalFromLocals(object, root) even when root->local is non-identity.
+    object->world=(depth==0)?parent:(parent*object->local);
     if(auto* node=object->AsNode())for(const auto& child:node->GetChildren())UpdatePrivateItem(child.get(),object->world,depth+1);
     object->UpdateWorldBound();
 }
@@ -1325,6 +1535,13 @@ std::shared_ptr<SceneSnapshot> CaptureItemScene(const ActorPreviewRequest& reque
     RE::TESModel* model{};
     if(auto* armor=form->As<RE::TESObjectARMO>()){
         for(auto& ground:armor->worldModels)if(const auto* path=ground.GetModel();path&&path[0]){model=&ground;break;}
+        if(!model){
+            for(auto* addon:armor->armorAddons){
+                if(!addon)continue;
+                for(auto& biped:addon->bipedModels)if(const auto* path=biped.GetModel();path&&path[0]){model=&biped;break;}
+                if(model)break;
+            }
+        }
     }else model=skyrim_cast<RE::TESModel*>(form);
     const auto* path=model?model->GetModel():nullptr;
     if(!path||!path[0]){status.message="This item has no world model to preview.";return {};}
@@ -1340,11 +1557,13 @@ std::shared_ptr<SceneSnapshot> CaptureItemScene(const ActorPreviewRequest& reque
     if(!root||root.get()==cached.get()){status.message="Could not create a private item model.";return {};}
     UpdatePrivateItem(root.get(),RE::NiTransform{});
     const auto& bound=root->worldBound;
-    if(!std::isfinite(bound.center.x)||!std::isfinite(bound.center.y)||!std::isfinite(bound.center.z)||
-        !std::isfinite(bound.radius)||bound.radius<=0){status.message="The item model has no usable bounds.";return {};}
-    auto scene=std::make_shared<SceneSnapshot>();scene->reference_id=request.item_form_id;scene->item_preview=true;
-    scene->center={bound.center.x,bound.center.y,bound.center.z};scene->head=scene->center;
-    scene->radius=std::clamp(bound.radius,.01F,4096.0F);scene->portrait_radius=scene->radius;
+    const bool root_bound_valid=std::isfinite(bound.center.x)&&std::isfinite(bound.center.y)&&std::isfinite(bound.center.z)&&
+        std::isfinite(bound.radius)&&bound.radius>0;
+    auto scene=std::make_shared<SceneSnapshot>();scene->reference_id=request.item_form_id;scene->item_preview=true;scene->ignore_world_fade=true;
+    if(root_bound_valid){
+        scene->center={bound.center.x,bound.center.y,bound.center.z};scene->head=scene->center;
+        scene->radius=std::clamp(bound.radius,.01F,4096.0F);scene->portrait_radius=scene->radius;
+    }
     PreviewPose pose(root.get(),RE::NiTransform{},ActorPreviewPose::Current);
     std::vector<RE::NiPointer<RE::NiTexture>> retained_textures;
     // Traverse CPU scene-graph snapshots without holding Skyrim's global BSGraphics renderer lock.
@@ -1355,13 +1574,51 @@ std::shared_ptr<SceneSnapshot> CaptureItemScene(const ActorPreviewRequest& reque
         retained_textures.clear();
         CollectGeometry(root.get(),root.get(),RE::NiTransform{},*scene,pose,false,0,false,&retained_textures);
     }
-    if(!scene->packets.empty() && (scene->skipped>0 || scene->filtered_effects>0)){
+    if(!scene->packets.empty()){
         PortraitBounds item_bounds;
-        for(const auto& pkt:scene->packets)item_bounds.Add(pkt.sort_center,std::max(.5F,bound.radius*.35F));
+        for(const auto& pkt:scene->packets){
+            if(pkt.has_exact_bounds){
+                item_bounds.low.x=std::min(item_bounds.low.x,pkt.bound_min.x);
+                item_bounds.low.y=std::min(item_bounds.low.y,pkt.bound_min.y);
+                item_bounds.low.z=std::min(item_bounds.low.z,pkt.bound_min.z);
+                item_bounds.high.x=std::max(item_bounds.high.x,pkt.bound_max.x);
+                item_bounds.high.y=std::max(item_bounds.high.y,pkt.bound_max.y);
+                item_bounds.high.z=std::max(item_bounds.high.z,pkt.bound_max.z);
+                item_bounds.valid=true;
+            }else if(pkt.has_sphere_bound){
+                item_bounds.Add(pkt.bound_sphere_center,pkt.bound_sphere_radius);
+            }
+        }
         if(item_bounds.valid){
             scene->center={(item_bounds.low.x+item_bounds.high.x)*.5F,(item_bounds.low.y+item_bounds.high.y)*.5F,(item_bounds.low.z+item_bounds.high.z)*.5F};
             scene->head=scene->center;
+            float max_radius=0.0F;
+            for(const auto& pkt:scene->packets){
+                if(pkt.has_exact_bounds){
+                    for(int ci=0;ci<8;++ci){
+                        const float cx=(ci&1)?pkt.bound_max.x:pkt.bound_min.x;
+                        const float cy=(ci&2)?pkt.bound_max.y:pkt.bound_min.y;
+                        const float cz=(ci&4)?pkt.bound_max.z:pkt.bound_min.z;
+                        const float dx=cx-scene->center.x,dy=cy-scene->center.y,dz=cz-scene->center.z;
+                        max_radius=std::max(max_radius,std::sqrt(dx*dx+dy*dy+dz*dz));
+                    }
+                }else if(pkt.has_sphere_bound){
+                    const float dx=pkt.bound_sphere_center.x-scene->center.x;
+                    const float dy=pkt.bound_sphere_center.y-scene->center.y;
+                    const float dz=pkt.bound_sphere_center.z-scene->center.z;
+                    max_radius=std::max(max_radius,std::sqrt(dx*dx+dy*dy+dz*dz)+pkt.bound_sphere_radius);
+                }
+            }
+            if(std::isfinite(max_radius)&&max_radius>0.0F){
+                scene->radius=std::clamp(max_radius,.01F,4096.0F);
+                scene->portrait_radius=scene->radius;
+                scene->has_item_bounds=true;
+            }
+        }else if(!root_bound_valid){
+            status.message="The item model has no usable bounds.";return {};
         }
+    }else if(!root_bound_valid){
+        status.message="The item model has no usable bounds.";return {};
     }
     status.available=!scene->packets.empty();status.geometry_count=scene->packets.size();status.skipped_geometry_count=scene->skipped;
     status.message=status.available?"World model preview.":"The item model contains no supported triangle geometry.";
@@ -1749,9 +2006,138 @@ void WriteBytesToCacheFile(const std::filesystem::path& path, const std::vector<
     out.flush();
 }
 
-std::string WriteActorPng(std::vector<std::uint8_t> pixels, SizeU size, const std::filesystem::path& path,
-    bool thumbnail_cache = false, const std::filesystem::path& secondary_cache_path = {})
+bool AutoFrameItemThumbnailBgra(
+    const std::vector<std::uint8_t>& src,
+    SizeU src_size,
+    SizeU dst_size,
+    std::vector<std::uint8_t>& dst,
+    std::size_t* out_visible_pixels = nullptr)
 {
+    if (src_size.width == 0U || src_size.height == 0U ||
+        dst_size.width == 0U || dst_size.height == 0U ||
+        src.size() < static_cast<std::size_t>(src_size.width) * src_size.height * 4U) {
+        if (out_visible_pixels != nullptr) *out_visible_pixels = 0U;
+        return false;
+    }
+
+    std::uint32_t min_x = src_size.width;
+    std::uint32_t min_y = src_size.height;
+    std::uint32_t max_x = 0U;
+    std::uint32_t max_y = 0U;
+    std::size_t visible = 0U;
+    const auto w = src_size.width;
+    const auto h = src_size.height;
+    for (std::uint32_t y = 0U; y < h; ++y) {
+        const auto row_offset = static_cast<std::size_t>(y) * w * 4U;
+        for (std::uint32_t x = 0U; x < w; ++x) {
+            if (src[row_offset + static_cast<std::size_t>(x) * 4U + 3U] >= 8U) {
+                ++visible;
+                min_x = std::min(min_x, x);
+                min_y = std::min(min_y, y);
+                max_x = std::max(max_x, x);
+                max_y = std::max(max_y, y);
+            }
+        }
+    }
+    if (out_visible_pixels != nullptr) {
+        *out_visible_pixels = visible;
+    }
+    if (visible < 8U || max_x < min_x || max_y < min_y) {
+        return false;
+    }
+
+    const float bbox_w = static_cast<float>(max_x - min_x + 1U);
+    const float bbox_h = static_cast<float>(max_y - min_y + 1U);
+    const float cx = (static_cast<float>(min_x) + static_cast<float>(max_x) + 1.0F) * 0.5F;
+    const float cy = (static_cast<float>(min_y) + static_cast<float>(max_y) + 1.0F) * 0.5F;
+    const float min_span = std::max(8.0F, static_cast<float>(dst_size.width) * 0.25F);
+    const float src_span = std::clamp(std::max(bbox_w, bbox_h) / 0.84F, min_span, static_cast<float>(std::max(w, h)));
+    const float origin_x = cx - src_span * 0.5F;
+    const float origin_y = cy - src_span * 0.5F;
+
+    const auto sample_premul = [&](float sx, float sy, float& b, float& g, float& r, float& a) noexcept {
+        const float px = sx - 0.5F;
+        const float py = sy - 0.5F;
+        const int x0 = static_cast<int>(std::floor(px));
+        const int y0 = static_cast<int>(std::floor(py));
+        const float fx = px - static_cast<float>(x0);
+        const float fy = py - static_cast<float>(y0);
+        const float weights[4]{
+            (1.0F - fx) * (1.0F - fy),
+            fx * (1.0F - fy),
+            (1.0F - fx) * fy,
+            fx * fy
+        };
+        const int xs[2]{ x0, x0 + 1 };
+        const int ys[2]{ y0, y0 + 1 };
+        b = g = r = a = 0.0F;
+        for (int iy = 0; iy < 2; ++iy) {
+            const int yy = ys[iy];
+            if (yy < 0 || yy >= static_cast<int>(h)) continue;
+            for (int ix = 0; ix < 2; ++ix) {
+                const int xx = xs[ix];
+                if (xx < 0 || xx >= static_cast<int>(w)) continue;
+                const float wt = weights[iy * 2 + ix];
+                const auto idx = (static_cast<std::size_t>(yy) * w + static_cast<std::size_t>(xx)) * 4U;
+                b += static_cast<float>(src[idx]) * wt;
+                g += static_cast<float>(src[idx + 1U]) * wt;
+                r += static_cast<float>(src[idx + 2U]) * wt;
+                a += static_cast<float>(src[idx + 3U]) * wt;
+            }
+        }
+    };
+
+    dst.assign(static_cast<std::size_t>(dst_size.width) * dst_size.height * 4U, 0U);
+    const float step_x = src_span / static_cast<float>(dst_size.width);
+    const float step_y = src_span / static_cast<float>(dst_size.height);
+    for (std::uint32_t dy = 0U; dy < dst_size.height; ++dy) {
+        const auto dst_row = static_cast<std::size_t>(dy) * dst_size.width * 4U;
+        for (std::uint32_t dx = 0U; dx < dst_size.width; ++dx) {
+            float sum_b = 0.0F;
+            float sum_g = 0.0F;
+            float sum_r = 0.0F;
+            float sum_a = 0.0F;
+            for (int sy = 0; sy < 2; ++sy) {
+                const float sample_y = origin_y + (static_cast<float>(dy) + (sy == 0 ? 0.25F : 0.75F)) * step_y;
+                for (int sx = 0; sx < 2; ++sx) {
+                    const float sample_x = origin_x + (static_cast<float>(dx) + (sx == 0 ? 0.25F : 0.75F)) * step_x;
+                    float sb{}, sg{}, sr{}, sa{};
+                    sample_premul(sample_x, sample_y, sb, sg, sr, sa);
+                    sum_b += sb;
+                    sum_g += sg;
+                    sum_r += sr;
+                    sum_a += sa;
+                }
+            }
+            const std::uint8_t oa = static_cast<std::uint8_t>(std::clamp(std::lround(sum_a * 0.25F), 0L, 255L));
+            const auto out_idx = dst_row + static_cast<std::size_t>(dx) * 4U;
+            if (oa == 0U) {
+                continue;
+            }
+            dst[out_idx] = static_cast<std::uint8_t>(std::clamp(std::lround(sum_b * 0.25F), 0L, static_cast<long>(oa)));
+            dst[out_idx + 1U] = static_cast<std::uint8_t>(std::clamp(std::lround(sum_g * 0.25F), 0L, static_cast<long>(oa)));
+            dst[out_idx + 2U] = static_cast<std::uint8_t>(std::clamp(std::lround(sum_r * 0.25F), 0L, static_cast<long>(oa)));
+            dst[out_idx + 3U] = oa;
+        }
+    }
+    return true;
+}
+
+std::string WriteActorPng(std::vector<std::uint8_t> pixels, SizeU size, const std::filesystem::path& path,
+    bool thumbnail_cache = false, const std::filesystem::path& secondary_cache_path = {},
+    bool auto_frame_item_thumbnail = false, std::uint32_t item_form_id = 0)
+{
+    if (auto_frame_item_thumbnail) {
+        std::vector<std::uint8_t> framed;
+        std::size_t visible_pixels = 0U;
+        if (!AutoFrameItemThumbnailBgra(pixels, size, {128U, 128U}, framed, &visible_pixels)) {
+            SKSE::log::warn("SkyUltra skipped empty item thumbnail capture for {:08X} ({} visible pixels).",
+                item_form_id, visible_pixels);
+            throw std::runtime_error("Item thumbnail rendered empty.");
+        }
+        pixels = std::move(framed);
+        size = {128U, 128U};
+    }
     const auto export_start = std::chrono::steady_clock::now();
     struct Apartment {
         HRESULT result=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
@@ -1853,13 +2239,22 @@ std::filesystem::path ItemThumbnailCachePath(std::uint32_t form_id)
             if (!plugin.empty()) {
                 const std::uint32_t local_id = file->IsLight() ? (form_id & 0x00000FFFU) : (form_id & 0x00FFFFFFU);
                 std::snprintf(hex_buf, sizeof(hex_buf), "%08X", local_id);
-                return dir / ("item-" + plugin + "-" + hex_buf + ".png");
+                return dir / ("item-v3-" + plugin + "-" + hex_buf + ".png");
             }
         }
         RE::TESModel* model{};
         if (auto* armor = form->As<RE::TESObjectARMO>()) {
             for (auto& ground : armor->worldModels) {
                 if (const auto* path = ground.GetModel(); path && path[0]) { model = &ground; break; }
+            }
+            if (!model) {
+                for (auto* addon : armor->armorAddons) {
+                    if (!addon) continue;
+                    for (auto& biped : addon->bipedModels) {
+                        if (const auto* path = biped.GetModel(); path && path[0]) { model = &biped; break; }
+                    }
+                    if (model) break;
+                }
             }
         } else {
             model = skyrim_cast<RE::TESModel*>(form);
@@ -1872,11 +2267,11 @@ std::filesystem::path ItemThumbnailCachePath(std::uint32_t form_id)
                 hash *= 1099511628211ULL;
             }
             std::snprintf(hex_buf, sizeof(hex_buf), "%016llX", static_cast<unsigned long long>(hash));
-            return dir / (std::string("item-model-") + hex_buf + ".png");
+            return dir / (std::string("item-v3-model-") + hex_buf + ".png");
         }
     }
     std::snprintf(hex_buf, sizeof(hex_buf), "%08X", form_id);
-    return dir / (std::string("item-form-") + hex_buf + ".png");
+    return dir / (std::string("item-v3-form-") + hex_buf + ".png");
 }
 
 struct PlayerIdentityKeys {
@@ -2922,18 +3317,72 @@ public:
         const auto center = work.request.portrait ? scene.head : scene.center;
         const auto radius = work.request.portrait ? scene.portrait_radius : scene.radius;
         const auto aspect = static_cast<float>(frame.size.width)/frame.size.height;
-        const auto distance = radius * 2.65F / work.request.zoom / std::min(1.0F,aspect);
-        const auto horizontal = std::cos(work.request.pitch)*distance;
         const auto effective_yaw = (work.request.portrait ? scene.portrait_yaw : scene.facing_yaw) + work.request.yaw;
-        const auto target_pt = DirectX::XMVectorSet(center.x, center.y, center.z + radius*0.04F, 1.0F);
-        const auto eye = DirectX::XMVectorSet(center.x + std::sin(effective_yaw)*horizontal,
-            center.y + std::cos(effective_yaw)*horizontal, center.z + radius*0.04F + std::sin(work.request.pitch)*distance, 1.0F);
-        const auto up = DirectX::XMVectorSet(-std::sin(effective_yaw)*std::sin(work.request.pitch),
-            -std::cos(effective_yaw)*std::sin(work.request.pitch), std::cos(work.request.pitch), 0.0F);
+        const float cos_pitch = std::cos(work.request.pitch);
+        const float sin_pitch = std::sin(work.request.pitch);
+        const float sin_yaw = std::sin(effective_yaw);
+        const float cos_yaw = std::cos(effective_yaw);
+        const auto to_eye = DirectX::XMVectorSet(sin_yaw * cos_pitch, cos_yaw * cos_pitch, sin_pitch, 0.0F);
+        const auto fwd = DirectX::XMVectorNegate(to_eye);
+        auto up = DirectX::XMVectorSet(-sin_yaw * sin_pitch, -cos_yaw * sin_pitch, cos_pitch, 0.0F);
+        auto right = DirectX::XMVector3Normalize(DirectX::XMVector3Cross(up, fwd));
+        if (is_item && std::abs(scene.item_roll) > 0.0001F) {
+            up = DirectX::XMVector3Normalize(DirectX::XMVectorAdd(
+                DirectX::XMVectorScale(up, std::cos(scene.item_roll)),
+                DirectX::XMVectorScale(right, std::sin(scene.item_roll))));
+            right = DirectX::XMVector3Normalize(DirectX::XMVector3Cross(up, fwd));
+        }
+        float distance = radius * 2.65F / work.request.zoom / std::min(1.0F,aspect);
+        if (is_item && scene.has_item_bounds) {
+            const float tan_y = std::tan(DirectX::XMConvertToRadians(21.0F));
+            const float tan_x = tan_y * aspect;
+            constexpr float kTargetFill = 0.80F;
+            const float eff_tan_x = tan_x * kTargetFill;
+            const float eff_tan_y = tan_y * kTargetFill;
+            const float sphere_scale_x = std::sqrt(1.0F + eff_tan_x * eff_tan_x) / eff_tan_x;
+            const float sphere_scale_y = std::sqrt(1.0F + eff_tan_y * eff_tan_y) / eff_tan_y;
+            const float min_front_clearance = std::max(0.05F, radius * 0.12F);
+            float fit_dist = 0.0F;
+            for (const auto& packet : scene.packets) {
+                if (packet.has_exact_bounds) {
+                    for (int ci = 0; ci < 8; ++ci) {
+                        const float cx = (ci & 1) ? packet.bound_max.x : packet.bound_min.x;
+                        const float cy = (ci & 2) ? packet.bound_max.y : packet.bound_min.y;
+                        const float cz = (ci & 4) ? packet.bound_max.z : packet.bound_min.z;
+                        const auto rel = DirectX::XMVectorSet(cx - center.x, cy - center.y, cz - center.z, 0.0F);
+                        const float rx = std::abs(DirectX::XMVectorGetX(DirectX::XMVector3Dot(rel, right)));
+                        const float ry = std::abs(DirectX::XMVectorGetX(DirectX::XMVector3Dot(rel, up)));
+                        const float rz = DirectX::XMVectorGetX(DirectX::XMVector3Dot(rel, fwd));
+                        fit_dist = std::max({ fit_dist, rx / eff_tan_x - rz, ry / eff_tan_y - rz, -rz + min_front_clearance });
+                    }
+                } else if (packet.has_sphere_bound) {
+                    const auto rel = DirectX::XMVectorSet(
+                        packet.bound_sphere_center.x - center.x,
+                        packet.bound_sphere_center.y - center.y,
+                        packet.bound_sphere_center.z - center.z, 0.0F);
+                    const float rx = std::abs(DirectX::XMVectorGetX(DirectX::XMVector3Dot(rel, right)));
+                    const float ry = std::abs(DirectX::XMVectorGetX(DirectX::XMVector3Dot(rel, up)));
+                    const float rz = DirectX::XMVectorGetX(DirectX::XMVector3Dot(rel, fwd));
+                    const float sr = packet.bound_sphere_radius;
+                    fit_dist = std::max({
+                        fit_dist,
+                        rx / eff_tan_x + sr * sphere_scale_x - rz,
+                        ry / eff_tan_y + sr * sphere_scale_y - rz,
+                        sr - rz + min_front_clearance
+                    });
+                }
+            }
+            if (std::isfinite(fit_dist) && fit_dist > 0.001F) {
+                distance = fit_dist / std::max(0.05F, work.request.zoom);
+            }
+        }
+        const float z_bias = is_item ? 0.0F : radius * 0.04F;
+        const auto target_pt = DirectX::XMVectorSet(center.x, center.y, center.z + z_bias, 1.0F);
+        const auto eye = DirectX::XMVectorAdd(target_pt, DirectX::XMVectorScale(to_eye, distance));
         const auto view = DirectX::XMMatrixLookAtLH(eye, target_pt, up);
-        auto projection = DirectX::XMMatrixPerspectiveFovLH(DirectX::XMConvertToRadians(42), aspect,
-            is_item?std::max(.0001F,radius*.005F):.5F,
-            distance+scene.radius*4.0F+(is_item?.1F:100.0F));
+        const float near_plane = is_item ? std::max(0.001F, std::min(radius * 0.005F, distance * 0.02F)) : 0.5F;
+        const float far_plane = distance + scene.radius * 6.0F + (is_item ? 1.0F : 100.0F);
+        auto projection = DirectX::XMMatrixPerspectiveFovLH(DirectX::XMConvertToRadians(42), aspect, near_plane, far_plane);
         projection.r[2]=DirectX::XMVectorAdd(projection.r[2],DirectX::XMVectorSet(2*work.request.pan_x,-2*work.request.pan_y,0,0));
         DrawConstants data{};
         DirectX::XMStoreFloat4x4(&data.view_projection, view*projection);
@@ -3294,9 +3743,13 @@ void ProcessActorExports(ID3D11Device* device, ID3D11DeviceContext* context,
     const std::vector<std::shared_ptr<PngExport>>& exports, bool allow_new_render_override = true)
 {
     static std::shared_ptr<RenderedFrame> s_thumbnail_frame;
+    static std::shared_ptr<RenderedFrame> s_item_thumbnail_frame;
     static ComPtr<ID3D11Texture2D> s_thumbnail_staging;
     static ID3D11Device* s_thumbnail_staging_device = nullptr;
     static SizeU s_thumbnail_staging_size{};
+    static ComPtr<ID3D11Texture2D> s_item_thumbnail_staging;
+    static ID3D11Device* s_item_thumbnail_staging_device = nullptr;
+    static SizeU s_item_thumbnail_staging_size{};
     static std::uint32_t s_splash_export_frame_counter = 0;
     const bool splash_active = FrameworkSplashActive();
     const bool allow_new_render = allow_new_render_override && (!splash_active || ((++s_splash_export_frame_counter % 3U) == 0U));
@@ -3316,12 +3769,14 @@ void ProcessActorExports(ID3D11Device* device, ID3D11DeviceContext* context,
         };
         try {
             if(std::chrono::steady_clock::now()-job->started>std::chrono::seconds(8))throw std::runtime_error("The model PNG capture timed out. Try saving again.");
+            const bool is_item_thumb = job->thumbnail && job->work.request.item_preview;
             if(!job->staging){
                 if(rendered_new_this_frame)continue;
                 rendered_new_this_frame=true;
                 if(job->thumbnail){
-                    if(!s_thumbnail_frame)s_thumbnail_frame=std::make_shared<RenderedFrame>();
-                    job->work.frame=s_thumbnail_frame;
+                    auto& target_frame = is_item_thumb ? s_item_thumbnail_frame : s_thumbnail_frame;
+                    if(!target_frame)target_frame=std::make_shared<RenderedFrame>();
+                    job->work.frame=target_frame;
                 }else{
                     job->work.frame=std::make_shared<RenderedFrame>();
                 }
@@ -3337,25 +3792,28 @@ void ProcessActorExports(ID3D11Device* device, ID3D11DeviceContext* context,
                 D3D11_TEXTURE2D_DESC desc{};job->work.frame->color->GetDesc(&desc);
                 desc.BindFlags=0;desc.MiscFlags=0;desc.Usage=D3D11_USAGE_STAGING;desc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
                 if(job->thumbnail){
-                    if(s_thumbnail_staging_device!=device){
-                        s_thumbnail_staging.Reset();
-                        s_thumbnail_staging_device=device;
-                        s_thumbnail_staging_size={};
+                    auto& shared_staging = is_item_thumb ? s_item_thumbnail_staging : s_thumbnail_staging;
+                    auto& shared_device = is_item_thumb ? s_item_thumbnail_staging_device : s_thumbnail_staging_device;
+                    auto& shared_size = is_item_thumb ? s_item_thumbnail_staging_size : s_thumbnail_staging_size;
+                    if(shared_device!=device){
+                        shared_staging.Reset();
+                        shared_device=device;
+                        shared_size={};
                     }
                     const bool staging_in_use=std::any_of(exports.begin(),exports.end(),[&](const auto& other){
-                        return other->staging&&other->staging.Get()==s_thumbnail_staging.Get();
+                        return other->staging&&other->staging.Get()==shared_staging.Get();
                     });
-                    if(!staging_in_use&&s_thumbnail_staging&&
-                        s_thumbnail_staging_size.width==desc.Width&&s_thumbnail_staging_size.height==desc.Height){
-                        job->staging=s_thumbnail_staging;
+                    if(!staging_in_use&&shared_staging&&
+                        shared_size.width==desc.Width&&shared_size.height==desc.Height){
+                        job->staging=shared_staging;
                     }else{
                         ComPtr<ID3D11Texture2D> created_staging;
                         if(FAILED(device->CreateTexture2D(&desc,nullptr,&created_staging)))throw std::runtime_error("Could not create the PNG capture buffer.");
                         job->staging=created_staging;
                         if(!staging_in_use){
-                            s_thumbnail_staging=created_staging;
-                            s_thumbnail_staging_device=device;
-                            s_thumbnail_staging_size={desc.Width,desc.Height};
+                            shared_staging=created_staging;
+                            shared_device=device;
+                            shared_size={desc.Width,desc.Height};
                         }
                     }
                 }else{
@@ -3386,6 +3844,7 @@ void ProcessActorExports(ID3D11Device* device, ID3D11DeviceContext* context,
             const auto path=job->thumbnail?job->cache_path:folder/filename;
             const auto secondary_path=job->thumbnail?job->secondary_cache_path:std::filesystem::path{};
             const auto thumbnail=job->thumbnail;
+            const auto item_form_id=job->work.request.item_form_id;
             const auto callback=job->callback;
             std::vector<std::future<void>> finished_workers;
             std::shared_ptr<PngExport> removed_job;
@@ -3398,10 +3857,10 @@ void ProcessActorExports(ID3D11Device* device, ID3D11DeviceContext* context,
                         it=g_export_workers.erase(it);
                     }else ++it;
                 }
-                g_export_workers.push_back(std::async(std::launch::async,[pixels=std::move(pixels),size,path,secondary_path,callback,thumbnail]()mutable{
+                g_export_workers.push_back(std::async(std::launch::async,[pixels=std::move(pixels),size,path,secondary_path,callback,thumbnail,is_item_thumb,item_form_id]()mutable{
                     bool saved=false;std::string detail;
                     try {
-                        if(thumbnail)detail=WriteActorPng(std::move(pixels),size,path,true,secondary_path);
+                        if(thumbnail)detail=WriteActorPng(std::move(pixels),size,path,true,secondary_path,is_item_thumb,item_form_id);
                         else {
                             std::filesystem::create_directories(path.parent_path());(void)WriteActorPng(std::move(pixels),size,path,false);
                             const auto written=WrittenActorPngPath(path);
@@ -3802,6 +4261,105 @@ void InvalidatePlayerPortraitCache(bool delete_disk_cache)
     }
 }
 
+PreviewCacheInventory GetPreviewCacheInventory(bool scan_disk)
+{
+    PreviewCacheInventory inv{};
+    {
+        const std::scoped_lock lock(g_mutex);
+        inv.item_ram_entries = g_item_thumbnail_cache.size();
+        inv.actor_ram_entries = g_actor_thumbnail_cache.size();
+        inv.active_preview_stages = g_previews.size();
+        inv.pending_exports = g_exports.size();
+        inv.pending_workers = g_export_workers.size() + g_thumbnail_read_workers.size();
+    }
+    if (scan_disk) {
+        inv.disk_scanned = true;
+        const auto scan_dir = [](const std::filesystem::path& dir, std::size_t& out_files, std::uint64_t& out_bytes) {
+            if (dir.empty()) return;
+            std::error_code ec;
+            if (!std::filesystem::is_directory(dir, ec) || ec) return;
+            for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+                if (ec) break;
+                std::error_code file_ec;
+                if (!entry.is_regular_file(file_ec) || file_ec) continue;
+                const auto ext = entry.path().extension().wstring();
+                if (_wcsicmp(ext.c_str(), L".png") != 0) continue;
+                ++out_files;
+                const auto sz = entry.file_size(file_ec);
+                if (!file_ec) out_bytes += sz;
+            }
+        };
+        scan_dir(ThumbnailCacheDirectory(true), inv.item_disk_files, inv.item_disk_bytes);
+        scan_dir(ThumbnailCacheDirectory(false), inv.actor_disk_files, inv.actor_disk_bytes);
+    }
+    return inv;
+}
+
+std::size_t ClearItemThumbnailCaches(bool clear_disk)
+{
+    std::size_t removed = 0U;
+    {
+        const std::scoped_lock lock(g_mutex);
+        removed += g_item_thumbnail_cache.size();
+        g_item_thumbnail_cache.clear();
+    }
+    if (clear_disk) {
+        const auto dir = ThumbnailCacheDirectory(true);
+        std::error_code ec;
+        if (!dir.empty() && std::filesystem::is_directory(dir, ec) && !ec) {
+            std::vector<std::filesystem::path> to_remove;
+            for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+                if (ec) break;
+                std::error_code file_ec;
+                if (!entry.is_regular_file(file_ec) || file_ec) continue;
+                if (_wcsicmp(entry.path().extension().wstring().c_str(), L".png") == 0) {
+                    to_remove.push_back(entry.path());
+                }
+            }
+            for (const auto& file_path : to_remove) {
+                std::error_code rm_ec;
+                if (std::filesystem::remove(file_path, rm_ec) && !rm_ec) {
+                    ++removed;
+                }
+            }
+        }
+    }
+    return removed;
+}
+
+std::size_t ClearActorThumbnailCaches(bool clear_disk)
+{
+    std::size_t removed = 0U;
+    g_player_portrait_revision.fetch_add(1ULL, std::memory_order_release);
+    {
+        const std::scoped_lock lock(g_mutex);
+        removed += g_actor_thumbnail_cache.size();
+        g_actor_thumbnail_cache.clear();
+    }
+    if (clear_disk) {
+        const auto dir = ThumbnailCacheDirectory(false);
+        std::error_code ec;
+        if (!dir.empty() && std::filesystem::is_directory(dir, ec) && !ec) {
+            std::vector<std::filesystem::path> to_remove;
+            for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+                if (ec) break;
+                std::error_code file_ec;
+                if (!entry.is_regular_file(file_ec) || file_ec) continue;
+                if (_wcsicmp(entry.path().extension().wstring().c_str(), L".png") == 0) {
+                    to_remove.push_back(entry.path());
+                }
+            }
+            for (const auto& file_path : to_remove) {
+                std::error_code rm_ec;
+                if (std::filesystem::remove(file_path, rm_ec) && !rm_ec) {
+                    ++removed;
+                }
+            }
+        }
+    }
+    return removed;
+}
+
 void NotifyNewGameCharacterSession() noexcept
 {
     std::uint32_t current_id = 0U;
@@ -3828,6 +4386,75 @@ void NotifyLoadedGameCharacterSession() noexcept
         InvalidatePlayerPortraitCache(false);
     } catch (...) {
     }
+}
+
+struct ItemThumbnailFraming {
+    float yaw{ 0.52F };
+    float pitch{ 0.42F };
+    float zoom{ 1.0F };
+    float roll{ 0.0F };
+};
+
+[[nodiscard]] ItemThumbnailFraming ComputeItemThumbnailFraming(const RE::TESForm* form) noexcept
+{
+    if (!form) {
+        return {};
+    }
+    if (form->As<RE::TESObjectBOOK>()) {
+        // World book NIFs lie flat with the front cover facing +Z and cover top toward +Y.
+        // Look down onto the cover right-side-up with subtle spine/page depth.
+        return { 2.96F, 1.24F, 1.0F, 0.0F };
+    }
+    if (const auto* weap = form->As<RE::TESObjectWEAP>()) {
+        if (weap->IsBow()) {
+            return { 1.28F, 0.18F, 1.0F, 0.34F };
+        }
+        if (weap->IsCrossbow()) {
+            return { 0.92F, 0.52F, 1.0F, 0.22F };
+        }
+        return { 1.32F, 0.20F, 1.0F, 0.68F };
+    }
+    if (const auto* armor = form->As<RE::TESObjectARMO>()) {
+        using Slot = RE::BGSBipedObjectForm::BipedObjectSlot;
+        if (armor->IsShield()) {
+            return { 0.38F, 0.86F, 1.0F, 0.0F };
+        }
+        if (armor->HasPartOf(Slot::kFeet)) {
+            return { 1.08F, 0.34F, 1.0F, 0.0F };
+        }
+        if (armor->HasPartOf(Slot::kHead) || armor->HasPartOf(Slot::kHair) || armor->HasPartOf(Slot::kCirclet)) {
+            return { 0.48F, 0.22F, 1.0F, 0.0F };
+        }
+        if (armor->HasPartOf(Slot::kHands)) {
+            return { 0.58F, 0.88F, 1.0F, 0.0F };
+        }
+        if (armor->HasPartOf(Slot::kRing) || armor->HasPartOf(Slot::kAmulet)) {
+            return { 0.45F, 0.86F, 1.0F, 0.0F };
+        }
+        // Body armor, cuirasses, robes and clothing ground NIFs typically face upward (+Z).
+        return { 0.34F, 0.92F, 1.0F, 0.0F };
+    }
+    if (form->Is(RE::FormType::Ammo)) {
+        return { 1.28F, 0.24F, 1.0F, 0.65F };
+    }
+    if (form->Is(RE::FormType::Scroll)) {
+        return { 0.78F, 0.62F, 1.0F, 0.35F };
+    }
+    if (form->Is(RE::FormType::KeyMaster)) {
+        return { 0.52F, 1.05F, 1.0F, 0.42F };
+    }
+    if (const auto* alch = form->As<RE::AlchemyItem>()) {
+        return alch->IsFood()
+            ? ItemThumbnailFraming{ 0.48F, 0.62F, 1.0F, 0.0F }
+            : ItemThumbnailFraming{ 0.48F, 0.22F, 1.0F, 0.0F };
+    }
+    if (form->Is(RE::FormType::SoulGem)) {
+        return { 0.52F, 0.26F, 1.0F, 0.0F };
+    }
+    if (form->Is(RE::FormType::Ingredient)) {
+        return { 0.52F, 0.52F, 1.0F, 0.0F };
+    }
+    return { 0.52F, 0.46F, 1.0F, 0.0F };
 }
 
 void CaptureItemThumbnail(ViewId owner,std::uint32_t form_id,ActorPreviewSaveCallback callback,bool use_preview,std::string_view preferred_cache_url_prefix)
@@ -3905,7 +4532,7 @@ void CaptureItemThumbnail(ViewId owner,std::uint32_t form_id,ActorPreviewSaveCal
         if(!busy && use_preview){
             if(const auto found=g_previews.find(owner);found!=g_previews.end()&&found->second.request.item_preview&&found->second.scene&&!found->second.scene->packets.empty()){
                 request=found->second.request;
-                request.size={128,128};
+                request.size={256,256};
                 request.visible=true;
                 request.live=false;
                 scene=found->second.scene;
@@ -3915,10 +4542,13 @@ void CaptureItemThumbnail(ViewId owner,std::uint32_t form_id,ActorPreviewSaveCal
     if(busy){callback(false,"Model captures are busy. Try again shortly.");return;}
     if(!scene){
         request.item_preview=true;request.item_form_id=form_id;
-        request.size={128,128};request.live=false;request.yaw=.5F;request.pitch=.3F;
+        const auto framing = ComputeItemThumbnailFraming(RE::TESForm::LookupByID(form_id));
+        request.size={256,256};request.live=false;request.yaw=framing.yaw;request.pitch=framing.pitch;request.zoom=framing.zoom;
         ActorPreviewStatus status;
-        scene=CaptureItemScene(request,status);
-        if(!scene){callback(false,status.message);return;}
+        auto captured_scene=CaptureItemScene(request,status);
+        if(!captured_scene){callback(false,status.message);return;}
+        captured_scene->item_roll=framing.roll;
+        scene=std::move(captured_scene);
     }
     auto job=std::make_shared<PngExport>();job->work={owner,request,std::move(scene),{},1};
     job->thumbnail=true;

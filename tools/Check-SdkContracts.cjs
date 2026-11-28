@@ -409,10 +409,15 @@ async function main(){
  checks+=3;
 
  // In-Game Developer Studio & Broken Mod Doctor contracts (Priority #4)
- const {skyUltraDevToolsMethods,diagnoseSkyUltraModRecord,readSkyUltraDeveloperSnapshot,reloadSkyUltraModViews,manageSkyUltraDiagnosticSample}=source(
+ const {skyUltraDevToolsMethods,diagnoseSkyUltraModRecord,readSkyUltraDeveloperSnapshot,reloadSkyUltraModViews,manageSkyUltraDiagnosticSample,recoverSkyUltraInputState,manageSkyUltraCaches,inspectSkyUltraForm,readSkyUltraRuntimeLogTail,detectSkyUltraHotkeyConflicts,summarizeSkyUltraBridgeMethods,generateSkyUltraModScaffold}=source(
   'sdk/typescript/src/devtools.ts',
-  ['skyUltraDevToolsMethods','diagnoseSkyUltraModRecord','readSkyUltraDeveloperSnapshot','reloadSkyUltraModViews','manageSkyUltraDiagnosticSample'],
+  ['skyUltraDevToolsMethods','diagnoseSkyUltraModRecord','readSkyUltraDeveloperSnapshot','reloadSkyUltraModViews','manageSkyUltraDiagnosticSample','recoverSkyUltraInputState','manageSkyUltraCaches','inspectSkyUltraForm','readSkyUltraRuntimeLogTail','detectSkyUltraHotkeyConflicts','summarizeSkyUltraBridgeMethods','generateSkyUltraModScaffold'],
  );
+ assert.ok(skyUltraDevToolsMethods.includes('ui.recoverInputState'));
+ assert.ok(skyUltraDevToolsMethods.includes('ui.manageCaches'));
+ assert.ok(skyUltraDevToolsMethods.includes('ui.inspectForm'));
+ assert.ok(skyUltraDevToolsMethods.includes('ui.getRuntimeLogTail'));
+ checks+=4;
  for(const m of skyUltraDevToolsMethods){
   assert.ok(manifest.permissions.pageRequests.includes(m),'Missing devtools method in skyultra.menu manifest: '+m);
   checks++;
@@ -457,6 +462,10 @@ async function main(){
   };
   if(m==='ui.reloadModViews')return {reloaded:true,reloadedViewCount:1,hotReloadEnabled:true};
   if(m==='ui.manageDiagnosticSample')return {accepted:true,action:p.action,modId:'samples.broken_mod'};
+  if(m==='ui.recoverInputState')return {recovered:true,actions:['Cleared stale PlayerControls held state'],message:'Recovered',skyrimState:{gameSessionActive:true,gamePaused:false,modalMenuOpen:false,hasInteractiveView:true,worldPausedBySkyUltra:false,activeReplacement:'none',openMenus:[],inputContextStack:['Gameplay'],controls:{wheelZoom:true,povSwitch:true,movement:true,looking:true,activate:true,fighting:true,menu:true,ignoreKeyboardMouse:false,textEntryCount:0},camera:{state:'FirstPerson',worldFov:80,firstPersonFov:80,isFirstPerson:true,isThirdPerson:false,isFreeCamera:false},playerControls:{setupHeldStatesForRelease:false,fovSlideMode:false,autoMove:false,blockPlayerInput:false,activateHeld:false,togglePovHeld:false,attackBlockHeld:false,suppressedMouseMask:0},inventory3d:{enableUserInput:true,startedZoom:false,zoomProgress:0,hasLoadTask:false,loadedModelCount:0,locked:false}}};
+  if(m==='ui.manageCaches')return {ok:true,action:p.action,removedCount:p.action==='clear-item-thumbnails'?12:0,message:'ok',caches:{itemRamEntries:12,actorRamEntries:3,activePreviewStages:0,pendingExports:0,pendingWorkers:0,diskScanned:true,itemDiskFiles:12,itemDiskBytes:4096,actorDiskFiles:3,actorDiskBytes:2048,memoryHits:10,diskHits:2,urlHits:4,gpuCaptures:1,avx2Active:true}};
+  if(m==='ui.inspectForm')return {found:true,query:p.query,form:{formId:'0x00000014',formIdDec:20,formType:'ActorCharacter',name:'Prisoner',editorId:'Player',sourcePlugin:'Skyrim.esm',lastOverridePlugin:'Skyrim.esm',isDynamic:false,isLight:false,value:0,weight:0,modelPath:'',keywords:['ActorTypeNPC']}};
+  if(m==='ui.getRuntimeLogTail')return {available:true,path:'SkyUltra.log',fileBytes:1024,totalTailLines:1,lines:['[info] Ready']};
   return {};
  }};
  const devSnap=await readSkyUltraDeveloperSnapshot(devBridge);
@@ -466,7 +475,49 @@ async function main(){
  assert.equal((await reloadSkyUltraModViews({modId:'samples.broken_mod',setHotReloadWatcher:true},devBridge)).reloaded,true);
  assert.equal((await manageSkyUltraDiagnosticSample('deploy-broken',devBridge)).action,'deploy-broken');
  await assert.rejects(manageSkyUltraDiagnosticSample('invalid-action',devBridge),/Unknown diagnostic sample action/);
- checks+=6;
+ const recRes=await recoverSkyUltraInputState({restoreCameraControls:true},devBridge);
+ assert.equal(recRes.recovered,true);
+ assert.equal(devCalls.at(-1)[0],'ui.recoverInputState');
+ assert.equal(devCalls.at(-1)[1].restoreCameraControls,true);
+ const cacheRes=await manageSkyUltraCaches({action:'inspect'},devBridge);
+ assert.equal(cacheRes.ok,true);
+ assert.equal(cacheRes.caches.diskScanned,true);
+ await assert.rejects(Promise.resolve().then(()=>manageSkyUltraCaches({action:'bad'},devBridge)),/Unsupported cache/);
+ const formRes=await inspectSkyUltraForm('0x14',devBridge);
+ assert.equal(formRes.found,true);
+ assert.equal(formRes.form.formId,'0x00000014');
+ await assert.rejects(Promise.resolve().then(()=>inspectSkyUltraForm('   ',devBridge)),/non-empty FormID/);
+ const logRes=await readSkyUltraRuntimeLogTail({maxLines:50,level:'warn',query:'ready'},devBridge);
+ assert.equal(logRes.available,true);
+ assert.equal(logRes.lines.length,1);
+ const conflicts=detectSkyUltraHotkeyConflicts({
+  menu:{keyboard:['Shift','F6'],gamepad:[],vr:[]},
+  virtualKeyboard:{keyboard:['Shift','K'],gamepad:[],vr:[]},
+  mods:[{modId:'test.mod',keyboard:['f6','shift'],gamepad:[],vr:[]}],
+ });
+ assert.equal(conflicts.length,1);
+ assert.equal(conflicts[0].device,'keyboard');
+ assert.equal(conflicts[0].owners.length,2);
+ checks+=12;
+ const methodStats=summarizeSkyUltraBridgeMethods([
+  {seq:1,timeMs:1,viewId:1,modId:'skyultra.menu',kind:'request',method:'game.getInventory',status:'ok',durationMs:2.5,payloadBytes:200},
+  {seq:2,timeMs:2,viewId:1,modId:'skyultra.menu',kind:'request',method:'game.getInventory',status:'ok',durationMs:5.5,payloadBytes:400},
+  {seq:3,timeMs:3,viewId:2,modId:'bad.mod',kind:'permission-denied',method:'ui.evalInView',status:'denied',durationMs:0.2,payloadBytes:12},
+ ]);
+ assert.equal(methodStats[0].method,'game.getInventory');
+ assert.equal(methodStats[0].calls,2);
+ assert.equal(methodStats[0].avgMs,4);
+ assert.equal(methodStats[0].maxMs,5.5);
+ assert.equal(methodStats[0].totalBytes,600);
+ assert.equal(methodStats[1].deniedCount,1);
+ const hudScaffold=generateSkyUltraModScaffold({id:'author.tactical_hud',name:'Tactical HUD',template:'hud-widget'});
+ assert.equal(hudScaffold.length,3);
+ assert.equal(JSON.parse(hudScaffold[0].content).id,'author.tactical_hud');
+ assert.ok(JSON.parse(hudScaffold[0].content).permissions.pageRequests.includes('game.subscribe'));
+ const papyrusScaffold=generateSkyUltraModScaffold({id:'author.quest_ui',name:'Quest UI',template:'papyrus-mod'});
+ assert.equal(papyrusScaffold.length,4);
+ assert.ok(papyrusScaffold.some(f=>f.path.endsWith('.psc')));
+ checks+=16;
 
  // Persistent Character/Profile Layouts contracts (Priority #5)
  const settingsExports=source(

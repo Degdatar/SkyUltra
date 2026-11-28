@@ -5707,6 +5707,7 @@ VirtualCraftingProxyState g_virtual_crafting_proxy;
 
 void ClearVirtualCraftingProxyUnlocked() noexcept
 {
+    ++g_virtual_crafting_proxy.generation;
     if (g_virtual_crafting_proxy.menu_map_installed) {
         if (auto* ui = RE::UI::GetSingleton(); ui != nullptr) {
             if (auto it = ui->menuMap.find(RE::CraftingMenu::MENU_NAME); it != ui->menuMap.end()) {
@@ -5757,6 +5758,9 @@ void ArmVirtualCraftingProxy(
         return;
     }
     if (workbench_ref != nullptr) {
+        auto* cm = RE::ControlMap::GetSingleton();
+        const bool had_pov_switch = cm != nullptr && cm->IsPOVSwitchControlsEnabled();
+        const bool had_wheel_zoom = cm != nullptr && cm->IsWheelZoomControlsEnabled();
         if (auto* events = RE::ScriptEventSourceHolder::GetSingleton(); events != nullptr) {
             RE::TESFurnitureEvent furn_ev{
                 RE::NiPointer<RE::TESObjectREFR>(player),
@@ -5764,6 +5768,20 @@ void ArmVirtualCraftingProxy(
                 RE::TESFurnitureEvent::FurnitureEventType::kEnter
             };
             events->SendEvent(&furn_ev);
+        }
+        // Synthetic furniture enter notification must not leave camera POV/zoom controls disabled
+        // when the player is not physically occupying the workbench.
+        if (cm != nullptr && !player->GetOccupiedFurniture()) {
+            using UEFlag = RE::ControlMap::UEFlag;
+            auto& cm_rt = cm->GetRuntimeData();
+            if (had_pov_switch && (!cm->IsPOVSwitchControlsEnabled() || !cm_rt.storedControls.all(UEFlag::kPOVSwitch))) {
+                cm->ToggleControls(UEFlag::kPOVSwitch, true, false);
+                cm_rt.storedControls.set(UEFlag::kPOVSwitch);
+            }
+            if (had_wheel_zoom && (!cm->IsWheelZoomControlsEnabled() || !cm_rt.storedControls.all(UEFlag::kWheelZoom))) {
+                cm->ToggleControls(UEFlag::kWheelZoom, true, false);
+                cm_rt.storedControls.set(UEFlag::kWheelZoom);
+            }
         }
     }
 

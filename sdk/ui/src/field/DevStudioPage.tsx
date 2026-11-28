@@ -8,28 +8,39 @@ import {
   captureLiveDomInspectorTree,
   clearSkyUltraBridgeLog,
   configureSkyUltraSpatialPlacement,
+  detectSkyUltraHotkeyConflicts,
   diagnoseCoexistenceAndLayering,
   diagnoseSkyUltraModRecord,
   generateSkyUltraBridgeCallSnippet,
+  generateSkyUltraModScaffold,
+  inspectSkyUltraForm,
+  manageSkyUltraCaches,
   manageSkyUltraDiagnosticSample,
   manageSkyUltraModRuntime,
   type JsonValue,
   type SkyUltraModRuntimeAction,
+  type SkyUltraModScaffoldTemplate,
   playSkyUltraSound,
   projectSkyUltraWorldAnchors,
   readSkyUltraDeveloperSnapshot,
+  readSkyUltraRuntimeLogTail,
+  recoverSkyUltraInputState,
   reloadSkyUltraModViews,
   runSkyUltraViewProbe,
   setSkyUltraModViewState,
   skyUltraActorBones,
   skyUltraSoundPresets,
   skyUltraSpatialModes,
+  summarizeSkyUltraBridgeMethods,
   toggleSkyUltraDomInspector,
   type SkyUltraDeveloperBridgeEntry,
+  type SkyUltraDeveloperCacheSnapshot,
   type SkyUltraDeveloperModRecord,
   type SkyUltraDeveloperSnapshot,
   type SkyUltraDomNodeSummary,
+  type SkyUltraFormInspectionResult,
   type SkyUltraProjectedAnchor,
+  type SkyUltraRuntimeLogTailResult,
   type SkyUltraSpatialMode,
   type SkyWebViewAPI,
 } from "@skyultra/sdk";
@@ -37,6 +48,7 @@ import { SkyFrame } from "../widgets.js";
 import { SkyColorWheel } from "../ColorWheel.js";
 import { SkyEquipmentSlot, SkyIcon, SkyEquipmentGlyph, SkyRangeSlider, SkySlider, skyEquipmentSlotIds, skyIconNames } from "../index.js";
 import { Icon } from "./icons.js";
+import { actorThumbnailQueue, itemThumbnailQueue } from "./itemThumbnails.js";
 import { Empty, SectionTitle } from "./pieces.js";
 
 type DevTab = "views" | "bridge" | "mods" | "doctor" | "workbench";
@@ -284,7 +296,155 @@ function createPreviewFixtureSnapshot(sampleState: "none" | "broken" | "repaired
       findings: diagnoseSkyUltraModRecord(m, bridgeLog),
     })),
     bridgeLog,
+    skyrimState: {
+      gameSessionActive: true,
+      gamePaused: true,
+      modalMenuOpen: false,
+      hasInteractiveView: true,
+      worldPausedBySkyUltra: true,
+      activeReplacement: "none",
+      openMenus: [
+        { name: "HUD Menu", depth: 2, pausesGame: false, modal: false, usesCursor: false, usesMenuContext: false, inventoryItemMenu: false },
+        { name: "SkyUltraOverlay", depth: 3, pausesGame: false, modal: false, usesCursor: false, usesMenuContext: false, inventoryItemMenu: false },
+        { name: "SkyUltraPause", depth: 0, pausesGame: true, modal: false, usesCursor: false, usesMenuContext: false, inventoryItemMenu: false },
+      ],
+      inputContextStack: ["Gameplay"],
+      controls: {
+        wheelZoom: true,
+        povSwitch: true,
+        movement: true,
+        looking: true,
+        activate: true,
+        fighting: true,
+        menu: true,
+        ignoreKeyboardMouse: false,
+        textEntryCount: 0,
+      },
+      camera: {
+        state: "FirstPerson",
+        worldFov: 80,
+        firstPersonFov: 80,
+        isFirstPerson: true,
+        isThirdPerson: false,
+        isFreeCamera: false,
+      },
+      playerControls: {
+        setupHeldStatesForRelease: false,
+        fovSlideMode: false,
+        autoMove: false,
+        blockPlayerInput: false,
+        activateHeld: false,
+        togglePovHeld: false,
+        attackBlockHeld: false,
+        suppressedMouseMask: 0,
+      },
+      inventory3d: {
+        enableUserInput: true,
+        startedZoom: false,
+        zoomProgress: 0,
+        hasLoadTask: false,
+        loadedModelCount: 0,
+        locked: false,
+      },
+    },
+    subscriptions: [
+      {
+        handle: 1,
+        viewId: 1,
+        modId: "skyultra.menu",
+        scope: "full",
+        intervalMs: 750,
+        topics: ["vitals", "equipment", "inventory", "effects", "quests", "followers"],
+        lastSequence: 42,
+        needsCatchup: false,
+      },
+    ],
+    hotkeys: {
+      menu: { keyboard: ["Shift", "F6"], gamepad: [], vr: [] },
+      virtualKeyboard: { keyboard: ["Shift", "K"], gamepad: [], vr: [] },
+      mods: [],
+    },
+    caches: {
+      itemRamEntries: 24,
+      actorRamEntries: 6,
+      activePreviewStages: 0,
+      pendingExports: 0,
+      pendingWorkers: 0,
+      diskScanned: false,
+      itemDiskFiles: 0,
+      itemDiskBytes: 0,
+      actorDiskFiles: 0,
+      actorDiskBytes: 0,
+      memoryHits: 48,
+      diskHits: 12,
+      urlHits: 19,
+      gpuCaptures: 4,
+      avx2Active: true,
+    },
   };
+}
+
+interface CapturedBridgeEvent {
+  id: number;
+  time: string;
+  eventName: string;
+  bytes: number;
+  preview: string;
+}
+
+interface PlaygroundHistoryItem {
+  id: number;
+  time: string;
+  method: string;
+  payloadText: string;
+  ok: boolean;
+  latencyMs: number;
+  bytes: number;
+  responseText: string;
+}
+
+interface LocalStorageEntryItem {
+  key: string;
+  bytes: number;
+  value: string;
+}
+
+const OBSERVED_BRIDGE_EVENTS = [
+  "skyultra.game.update",
+  "skyultra.menuSession",
+  "skyultra.visibility",
+  "skyultra.virtualKeyboard",
+  "skyultra.dev.probe",
+  "skyultra.inputToken",
+  "skyultra.inventoryMode",
+  "skyultra.barterMode",
+  "skyultra.magicMode",
+  "skyultra.favoritesMode",
+  "skyultra.containerMode",
+  "skyultra.bookMode",
+  "skyultra.bookActivate",
+  "skyultra.blacksmithMode",
+  "skyultra.enchantingMode",
+  "skyultra.alchemyMode",
+  "skyultra.sounds",
+  "skyultra.hotkey",
+] as const;
+
+function readWebViewStorageEntries(): LocalStorageEntryItem[] {
+  if (typeof window === "undefined" || !window.localStorage) return [];
+  const items: LocalStorageEntryItem[] = [];
+  for (let i = 0; i < window.localStorage.length; i += 1) {
+    const key = window.localStorage.key(i);
+    if (!key) continue;
+    const value = window.localStorage.getItem(key) ?? "";
+    items.push({
+      key,
+      bytes: (key.length + value.length) * 2,
+      value,
+    });
+  }
+  items.sort((a, b) => b.bytes - a.bytes || a.key.localeCompare(b.key));
+  return items;
 }
 
 export default function DevStudioPage({
@@ -352,6 +512,21 @@ export default function DevStudioPage({
   const [pgLatencyMs, setPgLatencyMs] = useState<number | null>(null);
   const [pgBusy, setPgBusy] = useState<boolean>(false);
   const [pgSnippetTarget, setPgSnippetTarget] = useState<"ts" | "js" | "papyrus">("ts");
+  const [pgHistory, setPgHistory] = useState<PlaygroundHistoryItem[]>([]);
+  const [recoveringInput, setRecoveringInput] = useState<boolean>(false);
+  const [liveEvents, setLiveEvents] = useState<CapturedBridgeEvent[]>([]);
+  const [eventStreamPaused, setEventStreamPaused] = useState<boolean>(false);
+  const [eventStreamFilter, setEventStreamFilter] = useState<string>("");
+  const [dispatchViewId, setDispatchViewId] = useState<number>(1);
+  const [dispatchEventName, setDispatchEventName] = useState<string>("skyultra.dev.probe");
+  const [dispatchPayloadText, setDispatchPayloadText] = useState<string>('{\n  "source": "devstudio",\n  "ping": true\n}');
+  const [scaffoldTemplate, setScaffoldTemplate] = useState<SkyUltraModScaffoldTemplate>("interactive-panel");
+  const [selectedScaffoldPath, setSelectedScaffoldPath] = useState<string>("manifest.json");
+  const [storageEntries, setStorageEntries] = useState<LocalStorageEntryItem[]>(() => readWebViewStorageEntries());
+  const [storageQuery, setStorageQuery] = useState<string>("");
+  const [selectedStorageKey, setSelectedStorageKey] = useState<string>("");
+  const nextEventSeqRef = useRef<number>(1);
+  const nextPgSeqRef = useRef<number>(1);
   const [sandboxColor, setSandboxColor] = useState<string>("#68b5ff");
   const [sandboxSlider, setSandboxSlider] = useState<number>(105);
 
@@ -369,6 +544,19 @@ export default function DevStudioPage({
     "game.subscribe",
   ]);
   const [tokenTick, setTokenTick] = useState<number>(0);
+  const [cacheSnapshot, setCacheSnapshot] = useState<SkyUltraDeveloperCacheSnapshot | null>(null);
+  const [cacheBusy, setCacheBusy] = useState<boolean>(false);
+  const [logTail, setLogTail] = useState<SkyUltraRuntimeLogTailResult | null>(null);
+  const [logLevel, setLogLevel] = useState<"all" | "warn" | "error">("all");
+  const [logQuery, setLogQuery] = useState<string>("");
+  const [logBusy, setLogBusy] = useState<boolean>(false);
+  const [formQuery, setFormQuery] = useState<string>("0x00000014");
+  const [formBusy, setFormBusy] = useState<boolean>(false);
+  const [formResult, setFormResult] = useState<SkyUltraFormInspectionResult | null>(null);
+  const [benchmarkSummary, setBenchmarkSummary] = useState<string | null>(null);
+  const [tokenOverrideName, setTokenOverrideName] = useState<string>("--sky-accent");
+  const [tokenOverrideValue, setTokenOverrideValue] = useState<string>("#dfb15b");
+  const [tokenOverrides, setTokenOverrides] = useState<Record<string, string>>({});
 
   useEffect(() => {
     if (!statusNote) return;
@@ -491,21 +679,344 @@ export default function DevStudioPage({
     }
   }, [pgPayloadText]);
 
-  const handleExecutePlayground = async (): Promise<void> => {
-    const method = pgMethod.trim();
-    if (!method || !playgroundParseResult.ok || pgBusy) return;
+  const handleExecutePlayground = async (
+    overrideMethod?: string,
+    overridePayloadText?: string,
+  ): Promise<void> => {
+    const method = (overrideMethod ?? pgMethod).trim();
+    if (!method || pgBusy) return;
+    let parsedValue: JsonValue;
+    const rawText = (overridePayloadText ?? pgPayloadText).trim();
+    if (!rawText) {
+      parsedValue = {};
+    } else if (overridePayloadText === undefined) {
+      if (!playgroundParseResult.ok) return;
+      parsedValue = playgroundParseResult.value;
+    } else {
+      try {
+        parsedValue = JSON.parse(rawText) as JsonValue;
+      } catch (err) {
+        setPgOutput(`Error: ${err instanceof Error ? err.message : "Invalid JSON payload."}`);
+        return;
+      }
+    }
     setPgBusy(true);
     const start = performance.now();
     try {
-      const response = await bridge.request(method, playgroundParseResult.value);
-      setPgLatencyMs(performance.now() - start);
-      setPgOutput(JSON.stringify(response, null, 2));
-      setStatusNote(`Executed ${method} (${(performance.now() - start).toFixed(2)} ms).`);
+      const response = await bridge.request(method, parsedValue);
+      const elapsed = performance.now() - start;
+      const serialized = JSON.stringify(response, null, 2);
+      setPgLatencyMs(elapsed);
+      setPgOutput(serialized);
+      setPgHistory((prev) => [
+        {
+          id: nextPgSeqRef.current++,
+          time: new Date().toLocaleTimeString(),
+          method,
+          payloadText: rawText || "{}",
+          ok: true,
+          latencyMs: elapsed,
+          bytes: serialized.length,
+          responseText: serialized,
+        },
+        ...prev,
+      ].slice(0, 15));
+      setStatusNote(`Executed ${method} (${elapsed.toFixed(2)} ms).`);
     } catch (err) {
-      setPgLatencyMs(performance.now() - start);
-      setPgOutput(`Error: ${err instanceof Error ? err.message : String(err)}`);
+      const elapsed = performance.now() - start;
+      const msg = `Error: ${err instanceof Error ? err.message : String(err)}`;
+      setPgLatencyMs(elapsed);
+      setPgOutput(msg);
+      setPgHistory((prev) => [
+        {
+          id: nextPgSeqRef.current++,
+          time: new Date().toLocaleTimeString(),
+          method,
+          payloadText: rawText || "{}",
+          ok: false,
+          latencyMs: elapsed,
+          bytes: msg.length,
+          responseText: msg,
+        },
+        ...prev,
+      ].slice(0, 15));
     } finally {
       setPgBusy(false);
+    }
+  };
+
+  const handleRecoverInputState = async (restoreCameraControls: boolean): Promise<void> => {
+    if (recoveringInput) return;
+    if (!native) {
+      setSnapshot((prev) => ({
+        ...prev,
+        skyrimState: prev.skyrimState
+          ? {
+              ...prev.skyrimState,
+              inputContextStack: ["Gameplay"],
+              controls: { ...prev.skyrimState.controls, wheelZoom: true, povSwitch: true },
+              playerControls: {
+                ...prev.skyrimState.playerControls,
+                setupHeldStatesForRelease: false,
+                fovSlideMode: false,
+                activateHeld: false,
+                togglePovHeld: false,
+                attackBlockHeld: false,
+                suppressedMouseMask: 0,
+              },
+              inventory3d: {
+                ...prev.skyrimState.inventory3d,
+                startedZoom: false,
+                zoomProgress: 0,
+                hasLoadTask: false,
+                loadedModelCount: 0,
+                locked: false,
+              },
+            }
+          : prev.skyrimState,
+      }));
+      setStatusNote(
+        `Preview mode: verified & recovered gameplay input${restoreCameraControls ? " (+ WheelZoom / POVSwitch)" : ""}.`,
+      );
+      return;
+    }
+    setRecoveringInput(true);
+    try {
+      const res = await recoverSkyUltraInputState({ restoreCameraControls }, bridge);
+      if (res.skyrimState) {
+        setSnapshot((prev) => ({ ...prev, skyrimState: res.skyrimState }));
+      }
+      setStatusNote(
+        res.actions.length > 0
+          ? `${res.message ?? "Recovered input state."} [${res.actions.join("; ")}]`
+          : (res.message ?? "Verified gameplay input state."),
+      );
+    } catch (err) {
+      setStatusNote(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRecoveringInput(false);
+    }
+  };
+
+  const handleCacheAction = async (
+    action: "inspect" | "clear-item-thumbnails" | "clear-actor-portraits" | "invalidate-game-data",
+  ): Promise<void> => {
+    if (cacheBusy) return;
+    if (!native) {
+      const base = cacheSnapshot ?? snapshot.caches ?? {
+        itemRamEntries: 24,
+        actorRamEntries: 6,
+        activePreviewStages: 0,
+        pendingExports: 0,
+        pendingWorkers: 0,
+        diskScanned: true,
+        itemDiskFiles: 24,
+        itemDiskBytes: 312 * 1024,
+        actorDiskFiles: 6,
+        actorDiskBytes: 94 * 1024,
+        memoryHits: 48,
+        diskHits: 12,
+        urlHits: 19,
+        gpuCaptures: 4,
+        avx2Active: true,
+      };
+      if (action === "clear-item-thumbnails") {
+        itemThumbnailQueue(bridge).clear();
+        setCacheSnapshot({ ...base, diskScanned: true, itemRamEntries: 0, itemDiskFiles: 0, itemDiskBytes: 0 });
+        setStatusNote("Preview mode: cleared item thumbnail caches.");
+      } else if (action === "clear-actor-portraits") {
+        actorThumbnailQueue(bridge).clear();
+        setCacheSnapshot({ ...base, diskScanned: true, actorRamEntries: 0, actorDiskFiles: 0, actorDiskBytes: 0 });
+        setStatusNote("Preview mode: cleared actor portrait caches.");
+      } else {
+        setCacheSnapshot({ ...base, diskScanned: true });
+        setStatusNote(action === "inspect" ? "Preview mode: scanned caches." : "Preview mode: refreshed shared game data.");
+      }
+      return;
+    }
+    setCacheBusy(true);
+    try {
+      const res = await manageSkyUltraCaches({ action, clearDisk: true }, bridge);
+      setCacheSnapshot(res.caches);
+      if (action === "clear-item-thumbnails") itemThumbnailQueue(bridge).clear();
+      if (action === "clear-actor-portraits") actorThumbnailQueue(bridge).clear();
+      setStatusNote(res.message ?? `Completed cache action '${action}'.`);
+    } catch (err) {
+      setStatusNote(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCacheBusy(false);
+    }
+  };
+
+  const handleLoadLogTail = async (overrideLevel?: "all" | "warn" | "error", overrideQuery?: string): Promise<void> => {
+    if (logBusy) return;
+    const targetLevel = overrideLevel ?? logLevel;
+    const targetQuery = overrideQuery ?? logQuery;
+    if (!native) {
+      const sampleLines = [
+        "[2026-11-28 21:08:11.102] [info] SkyUltra initialized CEF + Ultralight overlay pipeline.",
+        "[2026-11-28 21:08:14.420] [info] Loaded precompiled actor preview shaders from disk cache.",
+        "[2026-11-28 21:08:19.805] [warning] Sample warning entry filtered in preview mode.",
+      ].filter((line) => {
+        const low = line.toLowerCase();
+        if (targetLevel === "error") return low.includes("[error]");
+        if (targetLevel === "warn") return low.includes("[warning]") || low.includes("[error]");
+        return true;
+      }).filter((line) => !targetQuery.trim() || line.toLowerCase().includes(targetQuery.trim().toLowerCase()));
+      setLogTail({
+        available: true,
+        path: "My Games/Skyrim Special Edition/SKSE/SkyUltra.log",
+        fileBytes: 42810,
+        totalTailLines: sampleLines.length,
+        lines: sampleLines,
+      });
+      return;
+    }
+    setLogBusy(true);
+    try {
+      const res = await readSkyUltraRuntimeLogTail({ maxLines: 140, level: targetLevel, query: targetQuery }, bridge);
+      setLogTail(res);
+    } catch (err) {
+      setStatusNote(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLogBusy(false);
+    }
+  };
+
+  const handleInspectForm = async (overrideQuery?: string): Promise<void> => {
+    const q = (overrideQuery ?? formQuery).trim();
+    if (!q || formBusy) return;
+    if (!native) {
+      setFormResult({
+        found: true,
+        query: q,
+        form: {
+          formId: "0x00000014",
+          formIdDec: 20,
+          formType: "ActorCharacter",
+          name: "Prisoner",
+          editorId: "Player",
+          sourcePlugin: "Skyrim.esm",
+          lastOverridePlugin: "Skyrim.esm",
+          isDynamic: false,
+          isLight: false,
+          value: 0,
+          weight: 0,
+          modelPath: "Actors\\Character\\Character Assets\\MaleBody.nif",
+          keywords: ["ActorTypeNPC"],
+          actor: { race: "Nord", level: 81, cell: "Whiterun", x: 1420.5, y: -840.2, z: 128.0 },
+        },
+      });
+      return;
+    }
+    setFormBusy(true);
+    try {
+      const res = await inspectSkyUltraForm(q, bridge);
+      setFormResult(res);
+      if (!res.found) setStatusNote(res.message ?? `No form found for '${q}'.`);
+    } catch (err) {
+      setStatusNote(err instanceof Error ? err.message : String(err));
+    } finally {
+      setFormBusy(false);
+    }
+  };
+
+  const handleBenchmarkPlayground = async (): Promise<void> => {
+    const method = pgMethod.trim();
+    if (!method || pgBusy || !playgroundParseResult.ok) return;
+    setPgBusy(true);
+    setBenchmarkSummary(null);
+    const payload = playgroundParseResult.value;
+    const timings: number[] = [];
+    let lastSerialized = "";
+    try {
+      for (let i = 0; i < 5; i += 1) {
+        const t0 = performance.now();
+        const response = await bridge.request(method, payload);
+        const dt = performance.now() - t0;
+        timings.push(dt);
+        if (i === 4) lastSerialized = JSON.stringify(response, null, 2);
+      }
+      const sorted = [...timings].sort((a, b) => a - b);
+      const minMs = sorted[0] ?? 0;
+      const maxMs = sorted[sorted.length - 1] ?? 0;
+      const avgMs = timings.reduce((sum, v) => sum + v, 0) / timings.length;
+      const p95Ms = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))] ?? maxMs;
+      setPgOutput(lastSerialized);
+      setPgLatencyMs(avgMs);
+      const summary = `5× Benchmark (${method}): min ${minMs.toFixed(2)} ms · avg ${avgMs.toFixed(2)} ms · p95 ${p95Ms.toFixed(2)} ms · max ${maxMs.toFixed(2)} ms · ${formatBytes(lastSerialized.length)}`;
+      setBenchmarkSummary(summary);
+      setStatusNote(summary);
+    } catch (err) {
+      setStatusNote(`Benchmark failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setPgBusy(false);
+    }
+  };
+
+  const cssTokenHost = (): HTMLElement | null =>
+    typeof document !== "undefined"
+      ? document.querySelector<HTMLElement>(".atlas, [data-sky-palette], [data-theme]") ?? document.documentElement
+      : null;
+
+  const handleApplyTokenOverride = (): void => {
+    const varName = tokenOverrideName.trim();
+    const varVal = tokenOverrideValue.trim();
+    if (!varName.startsWith("--sky-") || !varVal) return;
+    const hostEl = cssTokenHost();
+    if (hostEl) hostEl.style.setProperty(varName, varVal);
+    setTokenOverrides((prev) => ({ ...prev, [varName]: varVal }));
+    setTokenTick((t) => t + 1);
+    setStatusNote(`Applied live CSS override ${varName}: ${varVal}`);
+  };
+
+  const handleResetTokenOverrides = (): void => {
+    const hostEl = cssTokenHost();
+    if (hostEl) {
+      for (const varName of Object.keys(tokenOverrides)) {
+        hostEl.style.removeProperty(varName);
+      }
+    }
+    setTokenOverrides({});
+    setTokenTick((t) => t + 1);
+    setStatusNote("Reset all live CSS token overrides.");
+  };
+
+  const handleDispatchCustomEvent = async (): Promise<void> => {
+    const eventName = dispatchEventName.trim();
+    if (!eventName || busy) return;
+    let payload: JsonValue = {};
+    const trimmed = dispatchPayloadText.trim();
+    if (trimmed) {
+      try {
+        payload = JSON.parse(trimmed) as JsonValue;
+      } catch (err) {
+        setStatusNote(`Custom event JSON error: ${err instanceof Error ? err.message : String(err)}`);
+        return;
+      }
+    }
+    if (!native) {
+      setLiveEvents((prev) => [
+        {
+          id: nextEventSeqRef.current++,
+          time: new Date().toLocaleTimeString(),
+          eventName,
+          bytes: JSON.stringify(payload).length,
+          preview: JSON.stringify(payload),
+        },
+        ...prev,
+      ].slice(0, 60));
+      setStatusNote(`Preview mode: dispatched '${eventName}' to view #${dispatchViewId}.`);
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await runSkyUltraViewProbe({ viewId: dispatchViewId, eventName, payload }, bridge);
+      setStatusNote(res.message ?? `Dispatched '${res.eventName ?? eventName}' to view #${dispatchViewId}.`);
+    } catch (err) {
+      setStatusNote(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -526,6 +1037,36 @@ export default function DevStudioPage({
     [mbId, mbName, mbVersion, mbEntry, mbStorage, mbAssetAccess, mbRequests],
   );
   const manifestValidation = useMemo(() => auditSkyUltraManifestObject(builtManifest), [builtManifest]);
+  const scaffoldFiles = useMemo(
+    () =>
+      generateSkyUltraModScaffold({
+        id: mbId,
+        name: mbName,
+        version: mbVersion,
+        entry: mbEntry,
+        template: scaffoldTemplate,
+        pageRequests: mbRequests,
+        storage: mbStorage,
+        assetAccess: mbAssetAccess,
+      }),
+    [mbId, mbName, mbVersion, mbEntry, scaffoldTemplate, mbRequests, mbStorage, mbAssetAccess],
+  );
+  const activeScaffoldFile = useMemo(
+    () => scaffoldFiles.find((f) => f.path === selectedScaffoldPath) ?? scaffoldFiles[0] ?? null,
+    [scaffoldFiles, selectedScaffoldPath],
+  );
+  const filteredStorageEntries = useMemo(() => {
+    const q = storageQuery.trim().toLowerCase();
+    return q ? storageEntries.filter((e) => e.key.toLowerCase().includes(q) || e.value.toLowerCase().includes(q)) : storageEntries;
+  }, [storageEntries, storageQuery]);
+  const storageTotalBytes = useMemo(
+    () => storageEntries.reduce((sum, item) => sum + item.bytes, 0),
+    [storageEntries],
+  );
+  const activeStorageEntry = useMemo(
+    () => storageEntries.find((item) => item.key === selectedStorageKey) ?? null,
+    [storageEntries, selectedStorageKey],
+  );
   const playgroundSnippet = useMemo(
     () =>
       generateSkyUltraBridgeCallSnippet(
@@ -564,6 +1105,8 @@ export default function DevStudioPage({
     }));
   }, [tab, tokenTick]);
   const coexistenceFindings = useMemo(() => diagnoseCoexistenceAndLayering(snapshot), [snapshot]);
+  const hotkeyConflicts = useMemo(() => detectSkyUltraHotkeyConflicts(snapshot.hotkeys), [snapshot.hotkeys]);
+  const activeCacheStats = cacheSnapshot ?? snapshot.caches ?? null;
   const migrationAudit = useMemo(
     () => auditLegacyModSourceForSkyUltra(migrationSource, { modId: migrationModId, modName: "Ported SkyUltra Overlay" }),
     [migrationSource, migrationModId],
@@ -622,6 +1165,42 @@ export default function DevStudioPage({
     setStatusNote(`Inspecting mod package '${targetId}' in Broken Mod Doctor.`);
     void refreshSnapshot();
   }, [inspectRequest?.modId, inspectRequest?.nonce, refreshSnapshot]);
+
+  useEffect(() => {
+    if (eventStreamPaused || typeof bridge?.on !== "function") return;
+    const unsubs = OBSERVED_BRIDGE_EVENTS.map((eventName) =>
+      bridge.on(eventName, (payload) => {
+        const serialized = typeof payload === "string" ? payload : JSON.stringify(payload ?? {});
+        const clipped = serialized.length > 220 ? `${serialized.slice(0, 217)}...` : serialized;
+        setLiveEvents((prev) => [
+          {
+            id: nextEventSeqRef.current++,
+            time: new Date().toLocaleTimeString(),
+            eventName,
+            bytes: serialized.length,
+            preview: clipped,
+          },
+          ...prev,
+        ].slice(0, 60));
+      }),
+    );
+    return () => {
+      for (const off of unsubs) off();
+    };
+  }, [bridge, eventStreamPaused]);
+
+  const methodBreakdown = useMemo(
+    () => summarizeSkyUltraBridgeMethods(snapshot.bridgeLog),
+    [snapshot.bridgeLog],
+  );
+
+  const filteredLiveEvents = useMemo(() => {
+    const q = eventStreamFilter.trim().toLowerCase();
+    if (!q) return liveEvents;
+    return liveEvents.filter(
+      (ev) => ev.eventName.toLowerCase().includes(q) || ev.preview.toLowerCase().includes(q),
+    );
+  }, [liveEvents, eventStreamFilter]);
 
   const totalVramBytes = useMemo(
     () => snapshot.views.reduce((sum, v) => sum + (v.surfaceBytes || 0), 0),
@@ -859,6 +1438,8 @@ export default function DevStudioPage({
         findings: m.findings,
       })),
       bridgeProfiler,
+      methodBreakdown: methodBreakdown.slice(0, 30),
+      skyrimState: snapshot.skyrimState ?? null,
       recentErrors: snapshot.bridgeLog.filter((e) => e.status === "denied" || e.status === "error").slice(0, 25),
     };
     if (navigator.clipboard) {
@@ -1290,6 +1871,345 @@ export default function DevStudioPage({
           )}
 
           <SkyFrame
+            eyebrow="ON-DEMAND SKYRIM UI STACK, CAMERA, CONTROLMAP & PLAYERCONTROLS INSPECTOR"
+            title="Live Skyrim Input & Camera Diagnostics"
+            style={{ marginTop: "16px" }}
+            actions={
+              <div className="dev-card__actions">
+                <button
+                  type="button"
+                  className="char-stage-btn"
+                  disabled={recoveringInput}
+                  onClick={() => void handleRecoverInputState(false)}
+                >
+                  <Icon name="shield" size={13} /> {recoveringInput ? "Checking…" : "Recover Input State"}
+                </button>
+                <button
+                  type="button"
+                  className="char-stage-btn char-stage-btn--primary"
+                  disabled={recoveringInput}
+                  title="Cleans stuck held states, stale menu contexts, Inventory3D zoom locks, and re-enables WheelZoom + POVSwitch if disabled."
+                  onClick={() => void handleRecoverInputState(true)}
+                >
+                  <Icon name="rotate" size={13} /> Recover + Restore Wheel/POV
+                </button>
+              </div>
+            }
+          >
+            {snapshot.skyrimState ? (
+              <div className="dev-skyrim-grid">
+                <div className="dev-metrics-row">
+                  <span>
+                    <small>CAMERA STATE &amp; FOV</small>
+                    <strong>
+                      {snapshot.skyrimState.camera.state} · {snapshot.skyrimState.camera.worldFov.toFixed(0)}° /{" "}
+                      {snapshot.skyrimState.camera.firstPersonFov.toFixed(0)}°
+                    </strong>
+                  </span>
+                  <span>
+                    <small>ACTIVE SKYULTRA OVERLAY MODE</small>
+                    <strong>
+                      {snapshot.skyrimState.activeReplacement.toUpperCase()} ·{" "}
+                      {snapshot.skyrimState.worldPausedBySkyUltra ? "WORLD PAUSED" : "LIVE WORLD"}
+                    </strong>
+                  </span>
+                  <span
+                    title="enableUserInput=ready is Skyrim's normal idle default. Only startedZoom / zoomProgress / loadedModels / loadTask indicate an active or stuck 3D preview lock."
+                  >
+                    <small>INVENTORY 3D PREVIEW</small>
+                    {(() => {
+                      const inv3d = snapshot.skyrimState.inventory3d;
+                      const inv3dLocked = Boolean(
+                        inv3d.locked ??
+                          (inv3d.startedZoom ||
+                            (inv3d.zoomProgress ?? 0) > 0.01 ||
+                            inv3d.loadedModelCount > 0 ||
+                            inv3d.hasLoadTask),
+                      );
+                      return (
+                        <strong className={inv3dLocked ? "text-danger" : ""}>
+                          {inv3dLocked ? "LOCKED" : "IDLE"} · zoom={String(inv3d.startedZoom)} · models=
+                          {inv3d.loadedModelCount} · input={inv3d.enableUserInput ? "ready" : "off"}
+                        </strong>
+                      );
+                    })()}
+                  </span>
+                  <span>
+                    <small>SUPPRESSED MOUSE MASK</small>
+                    <strong>0x{snapshot.skyrimState.playerControls.suppressedMouseMask.toString(16)}</strong>
+                  </span>
+                </div>
+
+                <div className="dev-skyrim-subsection">
+                  <small className="dev-subfilter-label">CONTROLMAP ENABLED FLAGS</small>
+                  <div className="dev-chip-row">
+                    {(
+                      [
+                        ["wheelZoom", snapshot.skyrimState.controls.wheelZoom],
+                        ["povSwitch", snapshot.skyrimState.controls.povSwitch],
+                        ["movement", snapshot.skyrimState.controls.movement],
+                        ["looking", snapshot.skyrimState.controls.looking],
+                        ["activate", snapshot.skyrimState.controls.activate],
+                        ["fighting", snapshot.skyrimState.controls.fighting],
+                        ["menu", snapshot.skyrimState.controls.menu],
+                      ] as const
+                    ).map(([label, enabled]) => (
+                      <span key={label} className={"dev-flag-pill " + (enabled ? "is-ok" : "is-bad")}>
+                        {label}: {enabled ? "ON" : "OFF"}
+                      </span>
+                    ))}
+                    <span
+                      className={
+                        "dev-flag-pill " + (snapshot.skyrimState.controls.ignoreKeyboardMouse ? "is-warn" : "is-ok")
+                      }
+                    >
+                      ignoreKBM: {snapshot.skyrimState.controls.ignoreKeyboardMouse ? "YES" : "NO"}
+                    </span>
+                    <span className="dev-flag-pill">textEntry: {snapshot.skyrimState.controls.textEntryCount}</span>
+                  </div>
+                </div>
+
+                <div className="dev-skyrim-subsection">
+                  <small className="dev-subfilter-label">PLAYERCONTROLS HELD &amp; POV FLAGS</small>
+                  <div className="dev-chip-row">
+                    {(
+                      [
+                        ["setupHeldRelease", snapshot.skyrimState.playerControls.setupHeldStatesForRelease],
+                        ["fovSlideMode", snapshot.skyrimState.playerControls.fovSlideMode],
+                        ["blockInput", snapshot.skyrimState.playerControls.blockPlayerInput],
+                        ["activateHeld", snapshot.skyrimState.playerControls.activateHeld],
+                        ["togglePovHeld", snapshot.skyrimState.playerControls.togglePovHeld],
+                        ["attackBlockHeld", snapshot.skyrimState.playerControls.attackBlockHeld],
+                      ] as const
+                    ).map(([label, active]) => (
+                      <span key={label} className={"dev-flag-pill " + (active ? "is-warn" : "is-ok")}>
+                        {label}: {active ? "ACTIVE" : "CLEAR"}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="dev-skyrim-subsection">
+                  <small className="dev-subfilter-label">
+                    CONTROLMAP CONTEXT STACK ({snapshot.skyrimState.inputContextStack.length})
+                  </small>
+                  <div className="dev-chip-row">
+                    {snapshot.skyrimState.inputContextStack.length > 0 ? (
+                      snapshot.skyrimState.inputContextStack.map((ctx, idx) => (
+                        <code key={`${ctx}-${idx}`} className="dev-perm-chip">
+                          {idx + 1}. {ctx}
+                        </code>
+                      ))
+                    ) : (
+                      <span className="dev-muted-inline">Empty context stack</span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="dev-skyrim-subsection">
+                  <small className="dev-subfilter-label">
+                    OPEN SKYRIM IMENU STACK ({snapshot.skyrimState.openMenus.length})
+                  </small>
+                  <div className="dev-chip-row">
+                    {snapshot.skyrimState.openMenus.map((m, idx) => (
+                      <span key={`${m.name}-${idx}`} className="dev-flag-pill">
+                        <strong>{m.name}</strong>
+                        <small>
+                          d={m.depth}
+                          {m.pausesGame ? " · PAUSE" : ""}
+                          {m.modal ? " · MODAL" : ""}
+                          {m.usesCursor ? " · CURSOR" : ""}
+                          {m.inventoryItemMenu ? " · ITEM" : ""}
+                        </small>
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <p className="dev-muted-inline">
+                Click Refresh Now to capture Skyrim&apos;s live ControlMap, PlayerControls, Camera &amp; UI menu stack.
+              </p>
+            )}
+          </SkyFrame>
+
+          <SkyFrame
+            eyebrow="IN-MEMORY & DISK PREVIEW CACHE INVENTORY · AVX2 & SHARED GAME DATA"
+            title="Native Thumbnail, Portrait & Data Cache Manager"
+            style={{ marginTop: "16px" }}
+            actions={
+              <div className="dev-card__actions">
+                <button
+                  type="button"
+                  className="char-stage-btn"
+                  disabled={cacheBusy}
+                  onClick={() => void handleCacheAction("inspect")}
+                >
+                  <Icon name="search" size={13} /> Scan Disk Cache
+                </button>
+                <button
+                  type="button"
+                  className="char-stage-btn"
+                  disabled={cacheBusy}
+                  onClick={() => void handleCacheAction("invalidate-game-data")}
+                >
+                  <Icon name="rotate" size={13} /> Refresh Game Data
+                </button>
+              </div>
+            }
+          >
+            {activeCacheStats ? (
+              <>
+                <div className="dev-metrics-row">
+                  <span>
+                    <small>ITEM THUMBNAIL RAM / DISK</small>
+                    <strong>
+                      {activeCacheStats.itemRamEntries} RAM ·{" "}
+                      {activeCacheStats.diskScanned
+                        ? `${activeCacheStats.itemDiskFiles} PNGs (${formatBytes(activeCacheStats.itemDiskBytes)})`
+                        : "Click Scan Disk"}
+                    </strong>
+                  </span>
+                  <span>
+                    <small>ACTOR PORTRAIT RAM / DISK</small>
+                    <strong>
+                      {activeCacheStats.actorRamEntries} RAM ·{" "}
+                      {activeCacheStats.diskScanned
+                        ? `${activeCacheStats.actorDiskFiles} PNGs (${formatBytes(activeCacheStats.actorDiskBytes)})`
+                        : "Click Scan Disk"}
+                    </strong>
+                  </span>
+                  <span>
+                    <small>CACHE HITS (MEM / FILE URL / DISK / GPU)</small>
+                    <strong>
+                      {activeCacheStats.memoryHits} / {activeCacheStats.urlHits} / {activeCacheStats.diskHits} /{" "}
+                      {activeCacheStats.gpuCaptures}
+                    </strong>
+                  </span>
+                  <span>
+                    <small>PREVIEW STAGES / QUEUE / AVX2</small>
+                    <strong>
+                      {activeCacheStats.activePreviewStages} stage(s) · {activeCacheStats.pendingExports} GPU ·{" "}
+                      {activeCacheStats.pendingWorkers} I/O · {activeCacheStats.avx2Active ? "AVX2 ON" : "Scalar"}
+                    </strong>
+                  </span>
+                </div>
+                <div className="dev-cache-actions">
+                  <button
+                    type="button"
+                    className="char-stage-btn char-stage-btn--primary"
+                    disabled={cacheBusy}
+                    onClick={() => void handleCacheAction("clear-item-thumbnails")}
+                  >
+                    <Icon name="rotate" size={13} /> Rebuild Item Thumbnails
+                  </button>
+                  <button
+                    type="button"
+                    className="char-stage-btn"
+                    disabled={cacheBusy}
+                    onClick={() => void handleCacheAction("clear-actor-portraits")}
+                  >
+                    <Icon name="rotate" size={13} /> Rebuild Actor Portraits
+                  </button>
+                </div>
+              </>
+            ) : (
+              <p className="dev-muted-inline">Cache statistics will appear on the next snapshot refresh.</p>
+            )}
+          </SkyFrame>
+
+          <SkyFrame
+            eyebrow="GAME-DATA SUBSCRIPTIONS & GLOBAL / PER-MOD HOTKEYS"
+            title={`Active Subscriptions (${snapshot.subscriptions?.length ?? snapshot.activeSubscriptionCount}) & Hotkey Registry`}
+            style={{ marginTop: "16px" }}
+            actions={
+              <span className={"dev-status-pill " + (hotkeyConflicts.length > 0 ? "is-error" : "is-ok")}>
+                {hotkeyConflicts.length > 0 ? `${hotkeyConflicts.length} HOTKEY CONFLICT(S)` : "NO HOTKEY CONFLICTS"}
+              </span>
+            }
+          >
+            <div className="dev-sub-hotkey-grid">
+              <div>
+                <small className="dev-subfilter-label">SUBSCRIBED MOD VIEWS ({snapshot.subscriptions?.length ?? 0})</small>
+                {snapshot.subscriptions && snapshot.subscriptions.length > 0 ? (
+                  <div className="dev-method-table" style={{ marginTop: "6px" }}>
+                    {snapshot.subscriptions.map((sub) => (
+                      <div key={`${sub.handle}-${sub.viewId}`} className="dev-history-item">
+                        <span className="dev-status-pill is-ok">{sub.scope.toUpperCase()}</span>
+                        <code>{sub.modId || `view:${sub.viewId}`}</code>
+                        <small>
+                          {sub.intervalMs} ms · seq #{sub.lastSequence} · {sub.topics.join(", ")}
+                        </small>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="dev-muted-inline" style={{ marginTop: "6px" }}>
+                    No active game.subscribe channels reported.
+                  </p>
+                )}
+              </div>
+
+              <div>
+                <small className="dev-subfilter-label">HOTKEY BINDINGS &amp; COLLISION CHECK</small>
+                {snapshot.hotkeys ? (
+                  <div className="dev-history-list" style={{ marginTop: "6px" }}>
+                    <div className="dev-history-item">
+                      <strong>SkyUltra Main Menu</strong>
+                      <code>
+                        {[
+                          snapshot.hotkeys.menu.keyboard.join("+"),
+                          snapshot.hotkeys.menu.gamepad.join("+"),
+                          snapshot.hotkeys.menu.vr.join("+"),
+                        ]
+                          .filter(Boolean)
+                          .join(" | ") || "Unbound"}
+                      </code>
+                    </div>
+                    <div className="dev-history-item">
+                      <strong>Virtual Keyboard</strong>
+                      <code>
+                        {[
+                          snapshot.hotkeys.virtualKeyboard.keyboard.join("+"),
+                          snapshot.hotkeys.virtualKeyboard.gamepad.join("+"),
+                          snapshot.hotkeys.virtualKeyboard.vr.join("+"),
+                        ]
+                          .filter(Boolean)
+                          .join(" | ") || "Unbound"}
+                      </code>
+                    </div>
+                    {snapshot.hotkeys.mods.map((modHk) => (
+                      <div key={modHk.modId} className="dev-history-item">
+                        <code>{modHk.modId}</code>
+                        <small>
+                          {[modHk.keyboard.join("+"), modHk.gamepad.join("+"), modHk.vr.join("+")]
+                            .filter(Boolean)
+                            .join(" | ") || "Unbound"}
+                        </small>
+                      </div>
+                    ))}
+                    {hotkeyConflicts.map((conflict) => (
+                      <div key={`${conflict.device}-${conflict.chord}`} className="dev-finding-card is-error">
+                        <div className="dev-finding-card__top">
+                          <span className="dev-status-pill is-error">CONFLICT</span>
+                          <code>
+                            {conflict.device}: {conflict.chord}
+                          </code>
+                          <strong>{conflict.owners.join(" vs ")}</strong>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="dev-muted-inline" style={{ marginTop: "6px" }}>
+                    Hotkey registry appears on next live native snapshot.
+                  </p>
+                )}
+              </div>
+            </div>
+          </SkyFrame>
+
+          <SkyFrame
             eyebrow="NEXT-GEN RUNTIME CAPABILITIES · AUDIO, 3D WORLDSPACE, VR ATGAZE & COMPETITOR SHIMS"
             title="Native Skyrim Audio, 3D Bone Anchors & Drop-In PrismaUI / Magelight Shims"
             style={{ marginTop: "16px" }}
@@ -1557,6 +2477,238 @@ export default function DevStudioPage({
               })}
             </div>
           )}
+
+          <SkyFrame
+            eyebrow="ON-DEMAND CLIENT AGGREGATION · CLICK ANY METHOD TO FILTER LEDGER"
+            title={`Per-Method Performance Breakdown (${methodBreakdown.length} Method(s))`}
+            style={{ marginTop: "6px" }}
+          >
+            {methodBreakdown.length === 0 ? (
+              <p className="dev-muted-inline">No bridge entries recorded yet.</p>
+            ) : (
+              <div className="dev-method-table" role="table" aria-label="Per-method latency and payload statistics">
+                <div className="dev-method-table__head" role="row">
+                  <span>METHOD</span>
+                  <span>CALLS</span>
+                  <span>AVG MS</span>
+                  <span>PEAK MS</span>
+                  <span>DATA</span>
+                  <span>ERR / DENIED</span>
+                </div>
+                {methodBreakdown.slice(0, 14).map((row) => (
+                  <button
+                    key={row.method}
+                    type="button"
+                    className={"dev-method-table__row" + (row.errorCount + row.deniedCount > 0 ? " has-errors" : "")}
+                    onClick={() => setBridgeQuery(row.method)}
+                    title={`Filter ledger for '${row.method}'`}
+                  >
+                    <code>{row.method}</code>
+                    <b>{row.calls}</b>
+                    <span>{row.avgMs.toFixed(2)}</span>
+                    <span className={row.maxMs >= 10 ? "text-danger" : ""}>{row.maxMs.toFixed(2)}</span>
+                    <span>{formatBytes(row.totalBytes)}</span>
+                    <span className={row.errorCount + row.deniedCount > 0 ? "text-danger" : ""}>
+                      {row.errorCount + row.deniedCount}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </SkyFrame>
+
+          <SkyFrame
+            eyebrow="ACTIVE WHILE DEV STUDIO IS OPEN · ZERO GAMEPLAY OVERHEAD WHEN CLOSED"
+            title={`Live Bridge Event Stream (${filteredLiveEvents.length}) & Custom Event Dispatcher`}
+            style={{ marginTop: "6px" }}
+            actions={
+              <div className="dev-card__actions">
+                <button
+                  type="button"
+                  className={"char-stage-btn" + (eventStreamPaused ? " char-stage-btn--active" : "")}
+                  onClick={() => setEventStreamPaused((p) => !p)}
+                >
+                  <Icon name={eventStreamPaused ? "play" : "pause"} size={13} />{" "}
+                  {eventStreamPaused ? "Resume Listener" : "Pause Listener"}
+                </button>
+                <button
+                  type="button"
+                  className="char-stage-btn"
+                  disabled={liveEvents.length === 0}
+                  onClick={() => setLiveEvents([])}
+                >
+                  Clear Events
+                </button>
+              </div>
+            }
+          >
+            <div className="dev-event-dispatch-grid">
+              <div className="dev-event-dispatch-form">
+                <span className="eyebrow">DISPATCH TEST EVENT TO VIEW</span>
+                <label style={{ display: "grid", gap: "4px", fontSize: "12px" }}>
+                  <small className="dev-subfilter-label">TARGET VIEW ID</small>
+                  <select
+                    className="settings-mod-input"
+                    value={dispatchViewId}
+                    onChange={(e) => setDispatchViewId(Number(e.currentTarget.value) || 1)}
+                  >
+                    {(snapshot.views.length > 0 ? snapshot.views : [{ viewId: 1, configId: "skyultra.menu", modId: "skyultra.menu" }]).map(
+                      (v) => (
+                        <option key={v.viewId} value={v.viewId}>
+                          #{v.viewId} · {v.configId || v.modId}
+                        </option>
+                      ),
+                    )}
+                  </select>
+                </label>
+                <label style={{ display: "grid", gap: "4px", fontSize: "12px" }}>
+                  <small className="dev-subfilter-label">EVENT NAME</small>
+                  <input
+                    type="text"
+                    className="settings-mod-input"
+                    value={dispatchEventName}
+                    onChange={(e) => setDispatchEventName(e.currentTarget.value)}
+                  />
+                </label>
+                <label style={{ display: "grid", gap: "4px", fontSize: "12px" }}>
+                  <small className="dev-subfilter-label">EVENT JSON PAYLOAD</small>
+                  <textarea
+                    rows={3}
+                    className="dev-code-box"
+                    value={dispatchPayloadText}
+                    onChange={(e) => setDispatchPayloadText(e.currentTarget.value)}
+                  />
+                </label>
+                <button
+                  type="button"
+                  className="char-stage-btn char-stage-btn--primary"
+                  disabled={busy || !dispatchEventName.trim()}
+                  onClick={() => void handleDispatchCustomEvent()}
+                >
+                  <Icon name="bell" size={13} /> Dispatch Event
+                </button>
+              </div>
+
+              <div className="dev-event-stream">
+                <div className="dev-event-stream__head">
+                  <input
+                    type="text"
+                    className="settings-mod-input"
+                    placeholder="Filter captured skyultra.* events…"
+                    value={eventStreamFilter}
+                    onChange={(e) => setEventStreamFilter(e.currentTarget.value)}
+                  />
+                </div>
+                <div className="dev-event-stream__list">
+                  {filteredLiveEvents.length === 0 ? (
+                    <p className="dev-muted-inline">
+                      Waiting for incoming events on this view… Dispatch a probe or trigger UI actions to observe live payloads.
+                    </p>
+                  ) : (
+                    filteredLiveEvents.map((ev) => (
+                      <div key={ev.id} className="dev-event-stream__row">
+                        <div className="dev-event-stream__meta">
+                          <strong>{ev.eventName}</strong>
+                          <small>
+                            {ev.time} · {ev.bytes} B
+                          </small>
+                        </div>
+                        <code>{ev.preview}</code>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            </div>
+          </SkyFrame>
+
+          <SkyFrame
+            eyebrow="ON-DEMAND NATIVE SKSE LOG TAIL · LAST 64 KB ONLY (ZERO GAMEPLAY OVERHEAD)"
+            title="Live SkyUltra.log Tail Viewer"
+            style={{ marginTop: "6px" }}
+            actions={
+              <div className="dev-card__actions">
+                {logTail && (
+                  <button
+                    type="button"
+                    className="char-stage-btn"
+                    disabled={logTail.lines.length === 0}
+                    onClick={() => {
+                      if (navigator.clipboard && logTail) {
+                        void navigator.clipboard.writeText(logTail.lines.join("\n"));
+                        setStatusNote(`Copied ${logTail.lines.length} SkyUltra.log lines to clipboard.`);
+                      }
+                    }}
+                  >
+                    Copy Log Tail
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="char-stage-btn char-stage-btn--primary"
+                  disabled={logBusy}
+                  onClick={() => void handleLoadLogTail()}
+                >
+                  <Icon name="rotate" size={13} /> {logBusy ? "Loading…" : logTail ? "Refresh Log Tail" : "Load Log Tail"}
+                </button>
+              </div>
+            }
+          >
+            <div className="dev-filter-toolbar" style={{ marginBottom: "10px" }}>
+              <div className="dev-filter-group" role="group" aria-label="Filter SkyUltra.log severity">
+                {(
+                  [
+                    { id: "all", label: "All Lines" },
+                    { id: "warn", label: "Warnings+" },
+                    { id: "error", label: "Errors Only" },
+                  ] as const
+                ).map((lvl) => (
+                  <button
+                    key={lvl.id}
+                    type="button"
+                    className={"dev-filter-pill dev-filter-pill--compact" + (logLevel === lvl.id ? " is-active" : "")}
+                    onClick={() => {
+                      setLogLevel(lvl.id);
+                      void handleLoadLogTail(lvl.id, logQuery);
+                    }}
+                  >
+                    {lvl.label}
+                  </button>
+                ))}
+              </div>
+              <label className="page-search dev-search-box">
+                <Icon name="search" size={15} />
+                <input
+                  aria-label="Filter SkyUltra.log text"
+                  placeholder="Filter log tail (e.g. thumbnail, cef, error)…"
+                  value={logQuery}
+                  onChange={(e) => setLogQuery(e.currentTarget.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void handleLoadLogTail(logLevel, e.currentTarget.value);
+                    }
+                  }}
+                />
+              </label>
+            </div>
+            {logTail ? (
+              <>
+                <p className="dev-muted-inline" style={{ marginBottom: "8px" }}>
+                  {logTail.available
+                    ? `${logTail.path} · ${formatBytes(logTail.fileBytes)} total · showing ${logTail.lines.length} of ${logTail.totalTailLines} matching tail line(s)`
+                    : (logTail.message ?? "SkyUltra.log unavailable.")}
+                </p>
+                <pre className="dev-log-output">
+                  {logTail.lines.length > 0 ? logTail.lines.join("\n") : "No matching lines in tail window."}
+                </pre>
+              </>
+            ) : (
+              <p className="dev-muted-inline">
+                Click Load Log Tail to inspect warnings, shader cache status, and runtime diagnostics without leaving Skyrim.
+              </p>
+            )}
+          </SkyFrame>
         </section>
       )}
 
@@ -2208,6 +3360,15 @@ export default function DevStudioPage({
                 {pgLatencyMs !== null && <span className="quiet-pill">{pgLatencyMs.toFixed(2)} ms RTT</span>}
                 <button
                   type="button"
+                  className="char-stage-btn"
+                  disabled={pgBusy || !playgroundParseResult.ok || !pgMethod.trim()}
+                  title="Runs the request 5 times sequentially and reports min/avg/p95/max RTT."
+                  onClick={() => void handleBenchmarkPlayground()}
+                >
+                  Benchmark 5×
+                </button>
+                <button
+                  type="button"
                   className="char-stage-btn char-stage-btn--primary"
                   disabled={pgBusy || !playgroundParseResult.ok || !pgMethod.trim()}
                   onClick={() => void handleExecutePlayground()}
@@ -2224,11 +3385,18 @@ export default function DevStudioPage({
                     [
                       "game.getPlayerSnapshot",
                       "game.getInventory",
-                      "game.getNearbyActors",
-                      "game.getActiveContainer",
+                      "game.getSpells",
+                      "game.getFavorites",
+                      "game.getAlchemySnapshot",
+                      "game.getEnchantingSnapshot",
+                      "game.getBlacksmithSnapshot",
+                      "game.getBarterSnapshot",
+                      "game.getContainerSnapshot",
+                      "game.getActiveBookSnapshot",
                       "ui.getSettings",
-                      "ui.playSound",
-                      "ui.evalInView",
+                      "ui.getPerformanceSnapshot",
+                      "ui.getDeveloperSnapshot",
+                      "ui.recoverInputState",
                     ] as const
                   ).map((m) => (
                     <button
@@ -2237,8 +3405,8 @@ export default function DevStudioPage({
                       className={"smart-chip" + (pgMethod === m ? " is-active" : "")}
                       onClick={() => {
                         setPgMethod(m);
-                        if (m === "ui.playSound") setPgPayloadText('{\n  "sound": "ok"\n}');
-                        else if (m === "game.getInventory") setPgPayloadText('{\n  "limit": 12\n}');
+                        if (m === "game.getInventory") setPgPayloadText('{\n  "limit": 12\n}');
+                        else if (m === "ui.recoverInputState") setPgPayloadText('{\n  "restoreCameraControls": false\n}');
                         else setPgPayloadText("{}");
                       }}
                     >
@@ -2277,11 +3445,75 @@ export default function DevStudioPage({
                   />
                 </label>
                 <div>
-                  <span className="eyebrow">RESPONSE JSON</span>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
+                    <span className="eyebrow">RESPONSE JSON</span>
+                    <button
+                      type="button"
+                      className="char-stage-btn char-stage-btn--sm"
+                      onClick={() => {
+                        if (navigator.clipboard) {
+                          void navigator.clipboard.writeText(pgOutput);
+                          setStatusNote("Copied Playground response JSON.");
+                        }
+                      }}
+                    >
+                      Copy Response
+                    </button>
+                  </div>
                   <pre className="dev-dom-repl__output" style={{ maxHeight: "220px", overflow: "auto", marginTop: "4px" }}>
                     {pgOutput}
                   </pre>
+                  {benchmarkSummary && (
+                    <p className="char-loadout-status-banner" style={{ marginTop: "6px" }}>
+                      {benchmarkSummary}
+                    </p>
+                  )}
                 </div>
+                {pgHistory.length > 0 && (
+                  <div className="dev-history-list">
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                      <span className="eyebrow">PLAYGROUND REQUEST HISTORY ({pgHistory.length}/15)</span>
+                      <button type="button" className="dev-search-clear" onClick={() => setPgHistory([])}>
+                        Clear
+                      </button>
+                    </div>
+                    {pgHistory.map((item) => (
+                      <div key={item.id} className="dev-history-item">
+                        <span className={"dev-status-pill " + (item.ok ? "is-ok" : "is-error")}>
+                          {item.ok ? "OK" : "ERR"}
+                        </span>
+                        <code>{item.method}</code>
+                        <small>
+                          {item.latencyMs.toFixed(2)} ms · {formatBytes(item.bytes)} · {item.time}
+                        </small>
+                        <button
+                          type="button"
+                          className="char-stage-btn char-stage-btn--sm"
+                          onClick={() => {
+                            setPgMethod(item.method);
+                            setPgPayloadText(item.payloadText);
+                            setPgOutput(item.responseText);
+                            setPgLatencyMs(item.latencyMs);
+                          }}
+                        >
+                          Load
+                        </button>
+                        <button
+                          type="button"
+                          className="char-stage-btn char-stage-btn--sm char-stage-btn--primary"
+                          disabled={pgBusy}
+                          onClick={() => {
+                            setPgMethod(item.method);
+                            setPgPayloadText(item.payloadText);
+                            void handleExecutePlayground(item.method, item.payloadText);
+                          }}
+                        >
+                          Replay
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
 
               <div style={{ display: "grid", gap: "10px", alignContent: "start" }}>
@@ -2323,6 +3555,197 @@ export default function DevStudioPage({
                   <code>{playgroundSnippet}</code>
                 </pre>
               </div>
+            </div>
+          </SkyFrame>
+
+          <SkyFrame
+            eyebrow="ON-DEMAND TESFORM & PLUGIN OVERRIDE LOOKUP"
+            title="Live Skyrim FormID & Record Inspector"
+            actions={
+              <div className="dev-card__actions">
+                {formResult?.found && formResult.form && (
+                  <button
+                    type="button"
+                    className="char-stage-btn"
+                    onClick={() => {
+                      if (navigator.clipboard && formResult.form) {
+                        void navigator.clipboard.writeText(JSON.stringify(formResult.form, null, 2));
+                        setStatusNote(`Copied record ${formResult.form.formId} JSON.`);
+                      }
+                    }}
+                  >
+                    Copy Record JSON
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="char-stage-btn char-stage-btn--primary"
+                  disabled={formBusy || !formQuery.trim()}
+                  onClick={() => void handleInspectForm()}
+                >
+                  <Icon name="search" size={13} /> {formBusy ? "Looking up…" : "Inspect Form"}
+                </button>
+              </div>
+            }
+          >
+            <div style={{ display: "grid", gap: "10px" }}>
+              <div className="smart-filter-chips" role="group" aria-label="Quick FormID lookups">
+                {(
+                  [
+                    { label: "Player Ref (0x14)", query: "0x00000014" },
+                    { label: "Iron Ingot (0x5ACE4)", query: "0x0005ACE4" },
+                    { label: "Gold (0x0F)", query: "0x0000000F" },
+                    { label: "Lockpick (0x0A)", query: "0x0000000A" },
+                  ] as const
+                ).map((preset) => (
+                  <button
+                    key={preset.query}
+                    type="button"
+                    className={"smart-chip" + (formQuery === preset.query ? " is-active" : "")}
+                    onClick={() => {
+                      setFormQuery(preset.query);
+                      void handleInspectForm(preset.query);
+                    }}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+              <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+                <input
+                  type="text"
+                  className="settings-mod-input"
+                  style={{ flex: "1 1 280px" }}
+                  aria-label="FormID or item/actor/spell name"
+                  placeholder="Enter FormID (0x14, 5ACE4) or item/actor/spell name…"
+                  value={formQuery}
+                  onChange={(e) => setFormQuery(e.currentTarget.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void handleInspectForm(e.currentTarget.value);
+                    }
+                  }}
+                />
+              </div>
+              {formResult?.found && formResult.form ? (
+                <>
+                  <div className="dev-metrics-row">
+                    <span>
+                      <small>FORM ID / TYPE</small>
+                      <strong>
+                        {formResult.form.formId} · {formResult.form.formType}
+                      </strong>
+                    </span>
+                    <span>
+                      <small>NAME / EDITOR ID</small>
+                      <strong>
+                        {formResult.form.name || "(Unnamed)"}{" "}
+                        {formResult.form.editorId ? `(${formResult.form.editorId})` : ""}
+                      </strong>
+                    </span>
+                    <span>
+                      <small>ORIGIN PLUGIN → OVERRIDE</small>
+                      <strong>
+                        {formResult.form.sourcePlugin}
+                        {formResult.form.lastOverridePlugin !== formResult.form.sourcePlugin
+                          ? ` → ${formResult.form.lastOverridePlugin}`
+                          : ""}
+                      </strong>
+                    </span>
+                    <span>
+                      <small>VALUE / WEIGHT / FLAGS</small>
+                      <strong>
+                        {formResult.form.value}g · {formResult.form.weight} wt
+                        {formResult.form.isLight ? " · ESL" : ""}
+                        {formResult.form.isDynamic ? " · Dynamic" : ""}
+                      </strong>
+                    </span>
+                  </div>
+                  {formResult.form.modelPath && (
+                    <code className="dev-url">Model: {formResult.form.modelPath}</code>
+                  )}
+                  {formResult.form.actor && (
+                    <div className="dev-metrics-row">
+                      <span>
+                        <small>ACTOR RACE / LEVEL</small>
+                        <strong>
+                          {formResult.form.actor.race} · Lv {formResult.form.actor.level}
+                        </strong>
+                      </span>
+                      <span>
+                        <small>CELL / POSITION</small>
+                        <strong>
+                          {formResult.form.actor.cell} ({formResult.form.actor.x}, {formResult.form.actor.y},{" "}
+                          {formResult.form.actor.z})
+                        </strong>
+                      </span>
+                    </div>
+                  )}
+                  {formResult.form.armor && (
+                    <div className="dev-metrics-row">
+                      <span>
+                        <small>ARMOR RATING / SHIELD</small>
+                        <strong>
+                          AR {formResult.form.armor.armorRating} · {formResult.form.armor.isShield ? "Shield" : "Armor"}
+                        </strong>
+                      </span>
+                      <span>
+                        <small>BIPED SLOT MASK</small>
+                        <strong>0x{formResult.form.armor.bipedSlotsMask.toString(16).toUpperCase()}</strong>
+                      </span>
+                    </div>
+                  )}
+                  {formResult.form.weapon && (
+                    <div className="dev-metrics-row">
+                      <span>
+                        <small>BASE DAMAGE / CLASS</small>
+                        <strong>
+                          {formResult.form.weapon.attackDamage} DMG ·{" "}
+                          {formResult.form.weapon.isBow
+                            ? "Bow"
+                            : formResult.form.weapon.isCrossbow
+                              ? "Crossbow"
+                              : "Melee/Staff"}
+                        </strong>
+                      </span>
+                    </div>
+                  )}
+                  {formResult.form.keywords.length > 0 && (
+                    <div className="dev-permissions-strip">
+                      <small>KEYWORDS ({formResult.form.keywords.length}):</small>
+                      <div className="dev-perm-chips">
+                        {formResult.form.keywords.map((kw) => (
+                          <code key={kw} className="dev-perm-chip">
+                            {kw}
+                          </code>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                  {formResult.matches && formResult.matches.length > 1 && (
+                    <div className="dev-chip-row">
+                      {formResult.matches.map((m) => (
+                        <button
+                          key={m.formId}
+                          type="button"
+                          className="smart-chip"
+                          onClick={() => {
+                            setFormQuery(m.formId);
+                            void handleInspectForm(m.formId);
+                          }}
+                        >
+                          {m.formId} · {m.name} ({m.formType})
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </>
+              ) : (
+                <p className="dev-muted-inline">
+                  {formResult?.message ?? "Inspect any loaded FormID, weapon, armor, ingot, NPC, or spell live in Skyrim."}
+                </p>
+              )}
             </div>
           </SkyFrame>
 
@@ -2473,14 +3896,286 @@ export default function DevStudioPage({
           </SkyFrame>
 
           <SkyFrame
+            eyebrow="INSTANT RUNNABLE PACKAGE AUTHORING · USES MANIFEST BUILDER FIELDS ABOVE"
+            title="Quick Mod Starter Scaffold Generator"
+            actions={
+              <div className="dev-card__actions">
+                {activeScaffoldFile && (
+                  <button
+                    type="button"
+                    className="char-stage-btn"
+                    onClick={() => {
+                      if (navigator.clipboard) {
+                        void navigator.clipboard.writeText(activeScaffoldFile.content);
+                        setStatusNote(`Copied ${activeScaffoldFile.path} (${activeScaffoldFile.content.length} chars).`);
+                      }
+                    }}
+                  >
+                    <Icon name="copy" size={13} /> Copy {activeScaffoldFile.path}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="char-stage-btn char-stage-btn--primary"
+                  disabled={busy || !manifestValidation.valid}
+                  onClick={async () => {
+                    if (!native) {
+                      setStatusNote(
+                        `Preview mode: generated ${scaffoldFiles.length} file(s) for Data/SkyUltra/${builtManifest.id}/`,
+                      );
+                      return;
+                    }
+                    setBusy(true);
+                    try {
+                      const res = await bridge.request<{ exported: boolean; directory?: string; message?: string }>(
+                        "ui.exportHudMod",
+                        {
+                          id: builtManifest.id,
+                          files: scaffoldFiles.map((f) => ({ path: f.path, content: f.content })),
+                        },
+                      );
+                      setStatusNote(res.message ?? (res.exported ? `Exported ${builtManifest.id}.` : "Export declined."));
+                      if (res.exported) void refreshSnapshot(true);
+                    } catch (err) {
+                      setStatusNote(err instanceof Error ? err.message : String(err));
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}
+                >
+                  <Icon name="download" size={13} /> Export Starter to Data/SkyUltra/
+                </button>
+              </div>
+            }
+          >
+            <div className="dev-scaffold-bar">
+              <div className="dev-filter-group" role="group" aria-label="Scaffold template">
+                {(
+                  [
+                    { id: "interactive-panel", label: "Interactive Panel" },
+                    { id: "hud-widget", label: "HUD Widget Overlay" },
+                    { id: "papyrus-mod", label: "Papyrus + UI Bridge" },
+                  ] as const
+                ).map((tpl) => (
+                  <button
+                    key={tpl.id}
+                    type="button"
+                    className={"dev-filter-pill dev-filter-pill--compact" + (scaffoldTemplate === tpl.id ? " is-active" : "")}
+                    onClick={() => setScaffoldTemplate(tpl.id)}
+                  >
+                    {tpl.label}
+                  </button>
+                ))}
+              </div>
+              <div className="dev-scaffold-tabs" role="tablist" aria-label="Scaffold files">
+                {scaffoldFiles.map((f) => (
+                  <button
+                    key={f.path}
+                    type="button"
+                    role="tab"
+                    aria-selected={activeScaffoldFile?.path === f.path}
+                    className={"smart-chip" + (activeScaffoldFile?.path === f.path ? " is-active" : "")}
+                    onClick={() => setSelectedScaffoldPath(f.path)}
+                  >
+                    {f.path}
+                  </button>
+                ))}
+              </div>
+            </div>
+            {activeScaffoldFile && (
+              <pre className="dev-dom-repl__output" style={{ marginTop: "10px", maxHeight: "300px", overflow: "auto" }}>
+                <code>{activeScaffoldFile.content}</code>
+              </pre>
+            )}
+          </SkyFrame>
+
+          <SkyFrame
+            eyebrow="ON-DEMAND CLIENT WEBVIEW STORAGE & VIEWPORT TELEMETRY"
+            title={`WebView localStorage (${storageEntries.length} keys · ${formatBytes(storageTotalBytes)}) & Viewport`}
+            actions={
+              <div className="dev-card__actions">
+                <button
+                  type="button"
+                  className="char-stage-btn"
+                  disabled={storageEntries.length === 0}
+                  onClick={() => {
+                    if (navigator.clipboard) {
+                      void navigator.clipboard.writeText(JSON.stringify(storageEntries, null, 2));
+                      setStatusNote(`Copied ${storageEntries.length} localStorage entries as JSON.`);
+                    }
+                  }}
+                >
+                  Export Storage JSON
+                </button>
+                <button
+                  type="button"
+                  className="char-stage-btn"
+                  onClick={() => {
+                    const next = readWebViewStorageEntries();
+                    setStorageEntries(next);
+                    setStatusNote(`Scanned ${next.length} localStorage key(s).`);
+                  }}
+                >
+                  <Icon name="rotate" size={13} /> Refresh Storage
+                </button>
+              </div>
+            }
+          >
+            <div className="dev-metrics-row" style={{ marginBottom: "10px" }}>
+              <span>
+                <small>VIEWPORT SIZE</small>
+                <strong>
+                  {typeof window !== "undefined" ? `${window.innerWidth} × ${window.innerHeight}` : "—"}
+                </strong>
+              </span>
+              <span>
+                <small>DEVICE PIXEL RATIO</small>
+                <strong>{typeof window !== "undefined" ? `${window.devicePixelRatio}x` : "—"}</strong>
+              </span>
+              <span>
+                <small>LOCALSTORAGE USAGE</small>
+                <strong>
+                  {storageEntries.length} key(s) · {formatBytes(storageTotalBytes)}
+                </strong>
+              </span>
+            </div>
+            <div className="dev-filter-toolbar" style={{ marginBottom: "10px" }}>
+              <label className="page-search dev-search-box" style={{ maxWidth: "100%" }}>
+                <Icon name="search" size={15} />
+                <input
+                  aria-label="Filter localStorage keys"
+                  placeholder="Filter by key or stored value…"
+                  value={storageQuery}
+                  onChange={(e) => setStorageQuery(e.currentTarget.value)}
+                />
+                {storageQuery && (
+                  <button type="button" className="dev-search-clear" onClick={() => setStorageQuery("")}>
+                    Clear
+                  </button>
+                )}
+              </label>
+            </div>
+            <div className="dev-storage-grid">
+              <div className="dev-storage-list">
+                {filteredStorageEntries.length === 0 ? (
+                  <p className="dev-muted-inline">No matching localStorage entries in this view.</p>
+                ) : (
+                  filteredStorageEntries.slice(0, 40).map((item) => (
+                    <div
+                      key={item.key}
+                      className={"dev-storage-row" + (selectedStorageKey === item.key ? " is-selected" : "")}
+                    >
+                      <button
+                        type="button"
+                        className="dev-storage-row__btn"
+                        onClick={() => setSelectedStorageKey(item.key)}
+                      >
+                        <code>{item.key}</code>
+                        <small>{formatBytes(item.bytes)}</small>
+                      </button>
+                      <button
+                        type="button"
+                        className="dev-search-clear"
+                        title={`Delete '${item.key}' from localStorage`}
+                        onClick={() => {
+                          window.localStorage?.removeItem(item.key);
+                          setStorageEntries(readWebViewStorageEntries());
+                          if (selectedStorageKey === item.key) setSelectedStorageKey("");
+                          setStatusNote(`Removed localStorage key '${item.key}'.`);
+                        }}
+                      >
+                        Delete
+                      </button>
+                    </div>
+                  ))
+                )}
+              </div>
+              <div className="dev-storage-preview">
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
+                  <span className="eyebrow">
+                    {activeStorageEntry ? `VALUE: ${activeStorageEntry.key}` : "SELECT A KEY TO INSPECT"}
+                  </span>
+                  {activeStorageEntry && (
+                    <button
+                      type="button"
+                      className="char-stage-btn char-stage-btn--sm"
+                      onClick={() => {
+                        if (navigator.clipboard) {
+                          void navigator.clipboard.writeText(activeStorageEntry.value);
+                          setStatusNote(`Copied value of '${activeStorageEntry.key}'.`);
+                        }
+                      }}
+                    >
+                      Copy Value
+                    </button>
+                  )}
+                </div>
+                <pre className="dev-dom-repl__output" style={{ maxHeight: "220px", overflow: "auto", marginTop: "6px" }}>
+                  <code>
+                    {activeStorageEntry
+                      ? (() => {
+                          try {
+                            return JSON.stringify(JSON.parse(activeStorageEntry.value), null, 2);
+                          } catch {
+                            return activeStorageEntry.value;
+                          }
+                        })()
+                      : "Click any localStorage key on the left to inspect its formatted value."}
+                  </code>
+                </pre>
+              </div>
+            </div>
+          </SkyFrame>
+
+          <SkyFrame
             eyebrow="ACTIVE THEME COMPUTED STYLES · CLICK ANY TOKEN TO COPY"
             title="Live --sky-* CSS Theme Token Inspector"
             actions={
-              <button type="button" className="char-stage-btn" onClick={() => setTokenTick((t) => t + 1)}>
-                <Icon name="rotate" size={13} /> Sample Tokens
-              </button>
+              <div className="dev-card__actions">
+                {Object.keys(tokenOverrides).length > 0 && (
+                  <button type="button" className="char-stage-btn" onClick={handleResetTokenOverrides}>
+                    Reset Overrides ({Object.keys(tokenOverrides).length})
+                  </button>
+                )}
+                <button type="button" className="char-stage-btn" onClick={() => setTokenTick((t) => t + 1)}>
+                  <Icon name="rotate" size={13} /> Sample Tokens
+                </button>
+              </div>
             }
           >
+            <div className="dev-token-override-row">
+              <select
+                className="settings-mod-input"
+                aria-label="Select CSS token to override"
+                value={tokenOverrideName}
+                onChange={(e) => {
+                  const name = e.currentTarget.value;
+                  setTokenOverrideName(name);
+                  const found = themeTokens.find((t) => t.name === name);
+                  if (found) setTokenOverrideValue(found.value);
+                }}
+              >
+                {themeTokens.map((t) => (
+                  <option key={t.name} value={t.name}>
+                    {t.name}
+                  </option>
+                ))}
+              </select>
+              <input
+                type="text"
+                className="settings-mod-input"
+                aria-label="CSS token override value"
+                placeholder="e.g. #e8b059 or 10px"
+                value={tokenOverrideValue}
+                onChange={(e) => setTokenOverrideValue(e.currentTarget.value)}
+              />
+              <button type="button" className="char-stage-btn char-stage-btn--primary" onClick={handleApplyTokenOverride}>
+                Apply Live Override
+              </button>
+              <button type="button" className="char-stage-btn" onClick={handleResetTokenOverrides}>
+                Reset
+              </button>
+            </div>
             <div className="token-swatch-grid">
               {themeTokens.map((tok) => {
                 const isColor = /^(#|rgb|hsl|oklch|color)/i.test(tok.value);

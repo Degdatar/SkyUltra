@@ -60,7 +60,12 @@
 #    include <utility>
 #    include <vector>
 
+#    include <RE/A/ActivateHandler.h>
 #    include <RE/A/Actor.h>
+#    include <RE/A/ActorState.h>
+#    include <RE/A/AttackBlockHandler.h>
+#    include <RE/B/BGSKeyword.h>
+#    include <RE/B/BGSKeywordForm.h>
 #    include <RE/B/BarterMenu.h>
 #    include <RE/B/BookMenu.h>
 #    include <RE/C/ContainerMenu.h>
@@ -79,8 +84,11 @@
 #    include <RE/U/UserEvents.h>
 #    include <RE/G/GFxMovieView.h>
 #    include <RE/G/GFxValue.h>
+#    include <RE/H/HeldStateHandler.h>
 #    include <RE/I/IMenu.h>
 #    include <RE/I/Inventory3DManager.h>
+#    include <RE/I/InventoryChanges.h>
+#    include <RE/I/InventoryEntryData.h>
 #    include <RE/I/InventoryMenu.h>
 #    include <RE/L/LocationDiscovery.h>
 #    include <RE/M/MenuOpenCloseEvent.h>
@@ -94,10 +102,22 @@
 #    include <RE/N/NiRTTI.h>
 #    include <RE/P/PlayerCamera.h>
 #    include <RE/P/PlayerCharacter.h>
+#    include <RE/P/PlayerControls.h>
+#    include <RE/P/ProcessLists.h>
+#    include <RE/RTTI.h>
 #    include <RE/R/Renderer.h>
+#    include <RE/S/SpellItem.h>
+#    include <RE/T/TESCameraState.h>
+#    include <RE/T/TESFile.h>
 #    include <RE/T/TESForm.h>
+#    include <RE/T/TESModel.h>
+#    include <RE/T/TESObjectARMA.h>
+#    include <RE/T/TESObjectARMO.h>
 #    include <RE/T/TESObjectREFR.h>
+#    include <RE/T/TESObjectWEAP.h>
+#    include <RE/T/TESRace.h>
 #    include <RE/T/ThumbstickEvent.h>
+#    include <RE/T/TogglePOVHandler.h>
 #    include <RE/U/UI.h>
 #    include <RE/U/UIMessageQueue.h>
 #endif
@@ -158,6 +178,8 @@ bool g_logged_first_browser_focus{};
 bool g_logged_first_browser_text_input{};
 POINT g_browser_cursor{};
 std::array<std::optional<skyultra::ViewId>, 3> g_mouse_capture{};
+std::uint32_t g_suppressed_mouse_buttons{ 0 };
+std::int64_t g_suppressed_mouse_until_ms{ 0 };
 std::optional<skyultra::ViewId> g_gamepad_stick_owner;
 std::uint8_t g_gamepad_stick_keys{};
 std::array<bool, 2> g_vr_suppressed_triggers{};
@@ -637,6 +659,10 @@ void SetSkyUltraPauseMenuVisible(bool visible, bool force = false) noexcept;
 void SyncSkyUltraWorldPause() noexcept;
 void ExitActiveBlacksmithFurniture() noexcept;
 void ScheduleBlacksmithFurnitureExit() noexcept;
+void RestoreGameplayInputStateAfterOverlayClose(
+    bool force_from_dev_studio,
+    bool restore_camera_controls,
+    std::vector<std::string>* actions_out = nullptr) noexcept;
 void SyncVanillaCompassVisibility(bool force = false) noexcept;
 void PublishOverlayViews();
 bool IsModalOrBlockingMenuOpen(RE::UI* ui) noexcept;
@@ -2255,6 +2281,7 @@ void ExitActiveBlacksmithFurniture() noexcept
             }
         }
     }
+    (void)g_game_task_queue.Post([] { RestoreGameplayInputStateAfterOverlayClose(false, false); });
 }
 
 void ScheduleBlacksmithFurnitureExit() noexcept
@@ -2326,6 +2353,244 @@ bool IsModalOrBlockingMenuOpen(RE::UI* ui) noexcept
         return true;
     }
     return false;
+}
+
+template <typename RecordFn>
+void RestoreFreeGameplayCameraControls(
+    RE::UI* ui,
+    RE::ControlMap* cm,
+    bool force_from_dev_studio,
+    RecordFn&& record) noexcept
+{
+    if (ui == nullptr || cm == nullptr) {
+        return;
+    }
+    if (force_from_dev_studio) {
+        if (IsModalOrBlockingMenuOpen(ui)) {
+            return;
+        }
+    } else {
+        if (!g_game_session_active.load(std::memory_order_relaxed) ||
+            HasVisibleInteractiveView() ||
+            ui->GameIsPaused() ||
+            IsModalOrBlockingMenuOpen(ui) ||
+            ui->IsMenuOpen("Dialogue Menu"sv) ||
+            ui->IsMenuOpen("Console"sv) ||
+            ui->IsMenuOpen("FavoritesMenu"sv) ||
+            ui->IsMenuOpen("MessageBoxMenu"sv)) {
+            return;
+        }
+        auto* player = RE::PlayerCharacter::GetSingleton();
+        if (player == nullptr ||
+            player->IsDead() ||
+            player->IsInKillMove() ||
+            player->IsOnMount() ||
+            player->GetOccupiedFurniture()) {
+            return;
+        }
+        const auto* actor_state = player->AsActorState();
+        if (actor_state != nullptr &&
+            (actor_state->GetSitSleepState() != RE::SIT_SLEEP_STATE::kNormal ||
+             actor_state->GetKnockState() != RE::KNOCK_STATE_ENUM::kNormal ||
+             actor_state->IsBleedingOut())) {
+            return;
+        }
+        auto* pc = RE::PlayerControls::GetSingleton();
+        if (pc != nullptr && (pc->data.povScriptMode || pc->data.povBeastMode)) {
+            return;
+        }
+        auto* cam = RE::PlayerCamera::GetSingleton();
+        if (cam == nullptr || (!cam->IsInFirstPerson() && !cam->IsInThirdPerson())) {
+            return;
+        }
+        if (!cm->IsMovementControlsEnabled() ||
+            !cm->IsLookingControlsEnabled() ||
+            !cm->IsFightingControlsEnabled()) {
+            return;
+        }
+    }
+
+    using UEFlag = RE::ControlMap::UEFlag;
+    auto& cm_rt = cm->GetRuntimeData();
+    if (!cm->IsWheelZoomControlsEnabled() || !cm_rt.storedControls.all(UEFlag::kWheelZoom)) {
+        cm->ToggleControls(UEFlag::kWheelZoom, true, false);
+        cm_rt.storedControls.set(UEFlag::kWheelZoom);
+        record("Re-enabled ControlMap kWheelZoom");
+    }
+    if (!cm->IsPOVSwitchControlsEnabled() || !cm_rt.storedControls.all(UEFlag::kPOVSwitch)) {
+        cm->ToggleControls(UEFlag::kPOVSwitch, true, false);
+        cm_rt.storedControls.set(UEFlag::kPOVSwitch);
+        record("Re-enabled ControlMap kPOVSwitch");
+    }
+    if (auto* pc = RE::PlayerControls::GetSingleton();
+        pc != nullptr && pc->togglePOVHandler != nullptr && !pc->togglePOVHandler->inputEventHandlingEnabled) {
+        pc->togglePOVHandler->inputEventHandlingEnabled = true;
+        record("Re-enabled PlayerControls togglePOVHandler");
+    }
+}
+
+void RestoreGameplayInputStateAfterOverlayClose(
+    bool force_from_dev_studio,
+    bool restore_camera_controls,
+    std::vector<std::string>* actions_out) noexcept
+{
+    const auto record = [&](std::string action) {
+        if (actions_out != nullptr) {
+            actions_out->push_back(std::move(action));
+        }
+    };
+    auto* ui = RE::UI::GetSingleton();
+    if (!force_from_dev_studio) {
+        if (!g_game_session_active.load(std::memory_order_relaxed) ||
+            HasVisibleInteractiveView() ||
+            ui == nullptr ||
+            ui->GameIsPaused() ||
+            IsModalOrBlockingMenuOpen(ui)) {
+            return;
+        }
+    }
+    if (ui == nullptr) {
+        return;
+    }
+
+    const bool any_item_or_craft_menu_open =
+        ui->IsMenuOpen("InventoryMenu"sv) ||
+        ui->IsMenuOpen("BarterMenu"sv) ||
+        ui->IsMenuOpen("ContainerMenu"sv) ||
+        ui->IsMenuOpen("Crafting Menu"sv) ||
+        ui->IsMenuOpen("Book Menu"sv) ||
+        ui->IsMenuOpen("MagicMenu"sv) ||
+        ui->IsMenuOpen("GiftMenu"sv);
+
+    if (!any_item_or_craft_menu_open) {
+        if (auto* inv3d = RE::Inventory3DManager::GetSingleton()) {
+            const auto clean_inv3d = [&](auto& rt) {
+                bool modified = false;
+                if (rt.startedZoom) {
+                    rt.startedZoom = false;
+                    modified = true;
+                }
+                if (rt.zoomProgress > 0.001F) {
+                    rt.zoomProgress = 0.0F;
+                    modified = true;
+                }
+                if (!rt.loadedModels.empty() || rt.loadTask != nullptr) {
+                    inv3d->UnloadInventoryItem();
+                    modified = true;
+                }
+                if (modified) {
+                    record("Cleared stale Inventory3DManager preview zoom/model state");
+                }
+            };
+            if (REL::Module::IsVR()) {
+                clean_inv3d(inv3d->GetVRRuntimeData());
+            } else {
+                clean_inv3d(inv3d->GetRuntimeData());
+            }
+            RE::Inventory3DManager::SetMouseRotation(false);
+        }
+    }
+
+    if (auto* cm = RE::ControlMap::GetSingleton()) {
+        const auto stack_contains = [&](RE::ControlMap::InputContextID ctx) noexcept {
+            const auto& stack = cm->GetRuntimeData().contextPriorityStack;
+            for (const auto entry : stack) {
+                if (entry == ctx) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        const auto should_pop_context = [&](RE::ControlMap::InputContextID ctx) noexcept {
+            switch (ctx) {
+            case RE::ControlMap::InputContextID::kBook:
+                return !ui->IsMenuOpen("Book Menu"sv);
+            case RE::ControlMap::InputContextID::kItemMenu:
+                return !ui->IsItemMenuOpen() && !any_item_or_craft_menu_open;
+            case RE::ControlMap::InputContextID::kInventory:
+                return !ui->IsMenuOpen("InventoryMenu"sv) && !ui->IsMenuOpen("BarterMenu"sv) &&
+                    !ui->IsMenuOpen("ContainerMenu"sv) && !ui->IsMenuOpen("GiftMenu"sv);
+            case RE::ControlMap::InputContextID::kFavorites:
+                return !ui->IsMenuOpen("FavoritesMenu"sv);
+            case RE::ControlMap::InputContextID::kCursor:
+                return !ui->IsMenuOpen("Cursor Menu"sv) && !ui->IsMenuOpen("MapMenu"sv) &&
+                    !ui->IsMenuOpen("Dialogue Menu"sv) && !HasVisibleInteractiveView();
+            default:
+                return false;
+            }
+        };
+        constexpr std::array<std::pair<RE::ControlMap::InputContextID, const char*>, 5> kRecoverableContexts{{
+            { RE::ControlMap::InputContextID::kBook, "kBook" },
+            { RE::ControlMap::InputContextID::kItemMenu, "kItemMenu" },
+            { RE::ControlMap::InputContextID::kInventory, "kInventory" },
+            { RE::ControlMap::InputContextID::kFavorites, "kFavorites" },
+            { RE::ControlMap::InputContextID::kCursor, "kCursor" },
+        }};
+        for (int pass = 0; pass < 4; ++pass) {
+            bool popped_any = false;
+            for (const auto& [ctx, label] : kRecoverableContexts) {
+                if (stack_contains(ctx) && should_pop_context(ctx)) {
+                    cm->PopInputContext(ctx);
+                    record(std::string("Popped stale ControlMap context ") + label);
+                    popped_any = true;
+                    break;
+                }
+            }
+            if (!popped_any) {
+                break;
+            }
+        }
+        RestoreFreeGameplayCameraControls(
+            ui, cm, force_from_dev_studio && restore_camera_controls, record);
+    }
+
+    if (auto* pc = RE::PlayerControls::GetSingleton()) {
+        bool cleared_pc = false;
+        if (pc->data.setupHeldStatesForRelease) {
+            pc->data.setupHeldStatesForRelease = false;
+            cleared_pc = true;
+        }
+        if (pc->data.fovSlideMode) {
+            pc->data.fovSlideMode = false;
+            cleared_pc = true;
+        }
+        const auto reset_held_handler = [&](RE::HeldStateHandler* handler) noexcept {
+            if (handler != nullptr && (handler->heldStateActive || handler->triggerReleaseEvent)) {
+                handler->heldStateActive = false;
+                handler->triggerReleaseEvent = false;
+                cleared_pc = true;
+            }
+        };
+        reset_held_handler(pc->activateHandler);
+        reset_held_handler(pc->togglePOVHandler);
+        reset_held_handler(pc->attackBlockHandler);
+#ifndef EXCLUSIVE_SKYRIM_VR
+        if (!REL::Module::IsVR() && pc->togglePOVHandler != nullptr && pc->togglePOVHandler->pressRegistered) {
+            pc->togglePOVHandler->pressRegistered = false;
+            cleared_pc = true;
+        }
+#endif
+        if (cleared_pc) {
+            record("Reset PlayerControls held/FOV-slide/POV states");
+        }
+    }
+
+    if (auto* input_mgr = RE::BSInputDeviceManager::GetSingleton()) {
+        if (auto* mouse = input_mgr->GetMouse()) {
+            auto& mouse_rt = mouse->GetRuntimeData();
+            if (mouse_rt.dInputPrevState.z != 0 || mouse_rt.dInputNextState.z != 0) {
+                mouse_rt.dInputPrevState.z = 0;
+                mouse_rt.dInputNextState.z = 0;
+                record("Zeroed BSWin32MouseDevice wheel delta");
+            }
+        }
+    }
+
+    if (force_from_dev_studio && g_suppressed_mouse_buttons != 0) {
+        g_suppressed_mouse_buttons = 0;
+        g_suppressed_mouse_until_ms = 0;
+        record("Cleared pending mouse-release suppression mask");
+    }
 }
 
 bool ShouldSuppressHudOverlays() noexcept
@@ -2892,11 +3157,16 @@ void SetBrowserVisible(bool visible, const char* reason = "Shift+F6",
             InputFocusForView(g_menu_view_id, skyultra::InputMode::MouseAndKeyboard));
     }
     PublishOverlayViews();
+    const bool was_world_paused = g_skyultra_world_paused;
     SyncSkyUltraWorldPause();
     if (exit_blacksmith_furniture) {
         ScheduleBlacksmithFurnitureExit();
     }
     PublishBrowserCursor(visible);
+    if (!visible && !was_world_paused) {
+        RestoreGameplayInputStateAfterOverlayClose(false, false);
+        (void)g_game_task_queue.Post([] { RestoreGameplayInputStateAfterOverlayClose(false, false); });
+    }
     if (visible && g_active_game_subscription_count.load(std::memory_order_relaxed) > 0) {
         (void)QueueNativeApiTask([] { PumpGameDataSubscriptions(true); });
     }
@@ -3713,6 +3983,49 @@ public:
                 }
 
                 if (!HasVisibleInteractiveView()) {
+                    if (button->GetDevice() == RE::INPUT_DEVICE::kMouse) {
+                        if (g_suppressed_mouse_buttons != 0) {
+                            if (SteadyClockNowMs() > g_suppressed_mouse_until_ms) {
+                                g_suppressed_mouse_buttons = 0;
+                            } else if (id_code < RE::BSWin32MouseDevice::Keys::kWheelUp) {
+                                const std::uint32_t bit = 1U << id_code;
+                                if ((g_suppressed_mouse_buttons & bit) != 0U) {
+                                    if (button->IsDown()) {
+                                        g_suppressed_mouse_buttons &= ~bit;
+                                    } else {
+                                        if (button->IsUp()) {
+                                            g_suppressed_mouse_buttons &= ~bit;
+                                        }
+                                        consume_input = true;
+                                    }
+                                }
+                            }
+                        }
+                        if ((id_code == RE::BSWin32MouseDevice::Keys::kWheelUp ||
+                             id_code == RE::BSWin32MouseDevice::Keys::kWheelDown) &&
+                            button->IsPressed()) {
+                            if (auto* cm = RE::ControlMap::GetSingleton();
+                                cm != nullptr &&
+                                (!cm->IsPOVSwitchControlsEnabled() || !cm->IsWheelZoomControlsEnabled())) {
+                                RestoreFreeGameplayCameraControls(
+                                    RE::UI::GetSingleton(), cm, false, [](std::string) noexcept {});
+                            }
+                        }
+                    }
+                    if (button->IsDown()) {
+                        if (auto* cm = RE::ControlMap::GetSingleton();
+                            cm != nullptr && !cm->IsPOVSwitchControlsEnabled()) {
+                            if (const auto* ue = RE::UserEvents::GetSingleton();
+                                ue != nullptr && !ue->togglePOV.empty() &&
+                                (button->GetUserEvent() == ue->togglePOV ||
+                                 (vr_hand < 0 &&
+                                  button->GetIDCode() == cm->GetMappedKey(
+                                      ue->togglePOV, button->GetDevice(), RE::ControlMap::InputContextID::kGameplay)))) {
+                                RestoreFreeGameplayCameraControls(
+                                    RE::UI::GetSingleton(), cm, false, [](std::string) noexcept {});
+                            }
+                        }
+                    }
                     continue;
                 }
 
@@ -3894,6 +4207,18 @@ public:
                         }
                         continue;
                     }
+                    const auto note_mouse_button_consumed = [&](std::uint32_t key_code) noexcept {
+                        if (key_code >= RE::BSWin32MouseDevice::Keys::kWheelUp) {
+                            return;
+                        }
+                        const std::uint32_t bit = 1U << key_code;
+                        if (button->IsUp()) {
+                            g_suppressed_mouse_buttons &= ~bit;
+                        } else if (button->IsDown() || button->IsPressed()) {
+                            g_suppressed_mouse_buttons |= bit;
+                            g_suppressed_mouse_until_ms = SteadyClockNowMs() + 1000;
+                        }
+                    };
                     const auto hit = HitTestBrowserCursor();
                     if (g_book_replacement_active && g_view_manager != nullptr) {
                         auto* cm = RE::ControlMap::GetSingleton();
@@ -3903,7 +4228,9 @@ public:
                             : 0xFFU;
                         if (mouse_act != 0xFFU && mouse_act != 0xFFFFFFFFU &&
                             mouse_act != RE::BSWin32MouseDevice::Keys::kLeftButton &&
+                            mouse_act < RE::BSWin32MouseDevice::Keys::kWheelUp &&
                             button->GetIDCode() == mouse_act) {
+                            note_mouse_button_consumed(mouse_act);
                             if (button->IsDown() && !button->IsRepeating() &&
                                 (SteadyClockNowMs() - g_book_opened_at_ms.load(std::memory_order_relaxed)) >= 250) {
                                 if (auto* menu_view = g_view_manager->Find(g_menu_view_id)) {
@@ -3923,6 +4250,7 @@ public:
                     case RE::BSWin32MouseDevice::Keys::kLeftButton:
                         if (!button->IsDown() && !button->IsUp()) {
                             if (hit.target || hit.block_game_input || g_mouse_capture[0]) {
+                                note_mouse_button_consumed(button->GetIDCode());
                                 consume_input = true;
                             }
                             continue;
@@ -3935,6 +4263,7 @@ public:
                     case RE::BSWin32MouseDevice::Keys::kRightButton:
                         if (!button->IsDown() && !button->IsUp()) {
                             if (hit.target || hit.block_game_input || g_mouse_capture[1]) {
+                                note_mouse_button_consumed(button->GetIDCode());
                                 consume_input = true;
                             }
                             continue;
@@ -3947,6 +4276,7 @@ public:
                     case RE::BSWin32MouseDevice::Keys::kMiddleButton:
                         if (!button->IsDown() && !button->IsUp()) {
                             if (hit.target || hit.block_game_input || g_mouse_capture[2]) {
+                                note_mouse_button_consumed(button->GetIDCode());
                                 consume_input = true;
                             }
                             continue;
@@ -3957,17 +4287,28 @@ public:
                                                     skyultra::MouseButtonAction::Up;
                         break;
                     case RE::BSWin32MouseDevice::Keys::kWheelUp:
-                        if (!button->IsDown()) continue;
+                        if (!button->IsDown()) {
+                            if (hit.target || hit.block_game_input) {
+                                consume_input = true;
+                            }
+                            continue;
+                        }
                         wheel = true;
                         wheel_y = 120;
                         break;
                     case RE::BSWin32MouseDevice::Keys::kWheelDown:
-                        if (!button->IsDown()) continue;
+                        if (!button->IsDown()) {
+                            if (hit.target || hit.block_game_input) {
+                                consume_input = true;
+                            }
+                            continue;
+                        }
                         wheel = true;
                         wheel_y = -120;
                         break;
                     default:
                         if (g_book_replacement_active || hit.block_game_input) {
+                            note_mouse_button_consumed(button->GetIDCode());
                             consume_input = true;
                         }
                         continue;
@@ -3979,6 +4320,9 @@ public:
                         target = g_mouse_capture[*capture_slot];
                     }
                     if (target) {
+                        if (!wheel) {
+                            note_mouse_button_consumed(button->GetIDCode());
+                        }
                         auto* view = g_view_manager->Find(*target);
                         const auto cursor = GetViewLocalCursor(*target);
                         if (view != nullptr && cursor) {
@@ -4021,6 +4365,9 @@ public:
                         continue;
                     }
                     if (hit.block_game_input) {
+                        if (!wheel) {
+                            note_mouse_button_consumed(button->GetIDCode());
+                        }
                         consume_input = true;
                     }
                 }
@@ -4152,6 +4499,8 @@ public:
                         (void)g_game_task_queue.Post([] { ExitActiveBlacksmithFurniture(); });
                     }
                 }
+                RestoreGameplayInputStateAfterOverlayClose(false, false);
+                (void)g_game_task_queue.Post([] { RestoreGameplayInputStateAfterOverlayClose(false, false); });
             }
             return RE::BSEventNotifyControl::kContinue;
         }
@@ -4195,6 +4544,7 @@ public:
                             (void)menu_view->SendEventJson("skyultra.syncHudOverlay", R"({"reason":"loadingClosed"})");
                         }
                     }
+                    (void)g_game_task_queue.Post([] { RestoreGameplayInputStateAfterOverlayClose(false, false); });
                 }
             }
         } else if (event->menuName == "Fader Menu"sv || event->menuName == "Mist Menu"sv) {
@@ -4214,6 +4564,7 @@ public:
                 }
                 if (auto* inv3d = RE::Inventory3DManager::GetSingleton()) {
                     inv3d->UnloadInventoryItem();
+                    RE::Inventory3DManager::SetMouseRotation(false);
                 }
                 if (auto* msg_queue = RE::UIMessageQueue::GetSingleton()) {
                     if (ui->IsMenuOpen("TweenMenu"sv)) {
@@ -4246,6 +4597,7 @@ public:
                 }
                 if (auto* inv3d = RE::Inventory3DManager::GetSingleton()) {
                     inv3d->UnloadInventoryItem();
+                    RE::Inventory3DManager::SetMouseRotation(false);
                 }
                 if (auto* msg_queue = RE::UIMessageQueue::GetSingleton()) {
                     if (ui->IsMenuOpen("Dialogue Menu"sv)) {
@@ -4274,6 +4626,10 @@ public:
                 if (auto menu = ui->GetMenu(is_favorites_menu ? "FavoritesMenu"sv : "MagicMenu"sv); menu && menu->uiMovie) {
                     menu->uiMovie->SetBackgroundAlpha(0.0F);
                     menu->uiMovie->SetVariable("_root._visible", RE::GFxValue(false));
+                }
+                if (auto* inv3d = RE::Inventory3DManager::GetSingleton()) {
+                    inv3d->UnloadInventoryItem();
+                    RE::Inventory3DManager::SetMouseRotation(false);
                 }
                 if (auto* msg_queue = RE::UIMessageQueue::GetSingleton()) {
                     if (is_magic_menu && ui->IsMenuOpen("TweenMenu"sv)) {
@@ -4310,6 +4666,7 @@ public:
                     }
                     if (auto* inv3d = RE::Inventory3DManager::GetSingleton()) {
                         inv3d->UnloadInventoryItem();
+                        RE::Inventory3DManager::SetMouseRotation(false);
                     }
                     if (auto* msg_queue = RE::UIMessageQueue::GetSingleton()) {
                         msg_queue->AddMessage(RE::ContainerMenu::MENU_NAME, RE::UI_MESSAGE_TYPE::kHide, nullptr);
@@ -4350,6 +4707,10 @@ public:
                     if (auto menu = ui->GetMenu<RE::CraftingMenu>(); menu && menu->uiMovie) {
                         menu->uiMovie->SetBackgroundAlpha(0.0F);
                         menu->uiMovie->SetVariable("_root._visible", RE::GFxValue(false));
+                    }
+                    if (auto* inv3d = RE::Inventory3DManager::GetSingleton()) {
+                        inv3d->UnloadInventoryItem();
+                        RE::Inventory3DManager::SetMouseRotation(false);
                     }
                     if (auto* msg_queue = RE::UIMessageQueue::GetSingleton()) {
                         msg_queue->AddMessage(RE::CraftingMenu::MENU_NAME, RE::UI_MESSAGE_TYPE::kHide, nullptr);
@@ -4406,6 +4767,7 @@ public:
                     g_modal_menu_open = ui->IsModalMenuOpen();
                     return RE::BSEventNotifyControl::kContinue;
                 }
+                (void)g_game_task_queue.Post([] { RestoreGameplayInputStateAfterOverlayClose(false, false); });
             }
         }
 
@@ -4419,6 +4781,10 @@ public:
                     if (auto menu = ui->GetMenu<RE::BookMenu>(); menu && menu->uiMovie) {
                         menu->uiMovie->SetBackgroundAlpha(0.0F);
                         menu->uiMovie->SetVariable("_root._visible", RE::GFxValue(false));
+                    }
+                    if (auto* inv3d = RE::Inventory3DManager::GetSingleton()) {
+                        inv3d->UnloadInventoryItem();
+                        RE::Inventory3DManager::SetMouseRotation(false);
                     }
                     if (auto* msg_queue = RE::UIMessageQueue::GetSingleton()) {
                         msg_queue->AddMessage(RE::BookMenu::MENU_NAME, RE::UI_MESSAGE_TYPE::kHide, nullptr);
@@ -4441,6 +4807,7 @@ public:
                     g_modal_menu_open = ui->IsModalMenuOpen();
                     return RE::BSEventNotifyControl::kContinue;
                 }
+                (void)g_game_task_queue.Post([] { RestoreGameplayInputStateAfterOverlayClose(false, false); });
             }
         }
 
@@ -5236,7 +5603,7 @@ void StartBrowser()
     record.initial_url=menu_url;record.javascript_enabled=true;record.wait_for_page_ready=true;
     menu_manifest->page_request_methods.emplace("game.itemAction");
     menu_manifest->page_request_methods.emplace("ui.manageModRuntime");
-    for (const auto* method : { "game.renameItem", "game.getSpells", "game.equipSpell", "game.renameSpell", "game.deleteSpell", "game.getFavorites", "game.setFavorite", "game.getContainerSnapshot", "game.containerTransfer", "game.getBlacksmithSnapshot", "game.blacksmithCraft", "game.blacksmithTemper", "game.getEnchantingSnapshot", "game.enchantItem", "game.disenchantItem", "game.renameEnchantment", "game.getAlchemySnapshot", "game.alchemyCraft", "game.eatIngredient", "game.getActiveBookSnapshot", "game.takeActiveBook", "game.openNativeActiveBook", "ui.clearBridgeLog", "ui.evalInView", "ui.setModViewState" }) menu_manifest->page_request_methods.emplace(method);
+    for (const auto* method : { "game.renameItem", "game.getSpells", "game.equipSpell", "game.renameSpell", "game.deleteSpell", "game.getFavorites", "game.setFavorite", "game.getContainerSnapshot", "game.containerTransfer", "game.getBlacksmithSnapshot", "game.blacksmithCraft", "game.blacksmithTemper", "game.getEnchantingSnapshot", "game.enchantItem", "game.disenchantItem", "game.renameEnchantment", "game.getAlchemySnapshot", "game.alchemyCraft", "game.eatIngredient", "game.getActiveBookSnapshot", "game.takeActiveBook", "game.openNativeActiveBook", "ui.clearBridgeLog", "ui.evalInView", "ui.setModViewState", "ui.recoverInputState" }) menu_manifest->page_request_methods.emplace(method);
     record.allowed_page_request_methods=menu_manifest->page_request_methods;
     record.browser_engine=static_cast<BrowserRuntimeRouter*>(g_browser_runtime.get())->ResolvedEngine(config.browser_engine);
     skyultra::RegisterTraceViewMetadata(
@@ -5625,7 +5992,8 @@ bool IsHostUiRequest(std::string_view name) noexcept
 {
     return name == "game.getPlayerSnapshot" || name == "game.subscribe" || name == "game.unsubscribe" || name == "game.getInventory" || name == "game.equipItem" || name == "game.unequipItem" || name == "game.itemAction" || name == "game.renameItem" || name == "game.getBarterSnapshot" || name == "game.barterTransaction" || name == "game.getContainerSnapshot" || name == "game.containerTransfer" || name == "game.getBlacksmithSnapshot" || name == "game.blacksmithCraft" || name == "game.blacksmithTemper" || name == "game.getEnchantingSnapshot" || name == "game.enchantItem" || name == "game.disenchantItem" || name == "game.renameEnchantment" || name == "game.getAlchemySnapshot" || name == "game.alchemyCraft" || name == "game.eatIngredient" || name == "game.getActiveBookSnapshot" || name == "game.takeActiveBook" || name == "game.openNativeActiveBook" || name == "game.getSpells" || name == "game.equipSpell" || name == "game.renameSpell" || name == "game.deleteSpell" || name == "game.getFavorites" || name == "game.setFavorite" || name == "game.getNearbyNpcs" || name == "game.searchNpcs" ||
         name == "ui.getSplashStatus" || name == "ui.replaySplash" || name == "ui.setCursor" || name == "ui.close" || name == "ui.getSettings" || name == "ui.updateSettings" || name == "ui.pageReady" || name == "ui.configureWidgets" || name == "ui.setInputScope" || name == "ui.getPerformanceSnapshot" ||
-        name == "ui.getDeveloperSnapshot" || name == "ui.manageModRuntime" || name == "ui.reloadModViews" || name == "ui.exportHudMod" || name == "ui.manageDiagnosticSample" || name == "ui.clearBridgeLog" || name == "ui.evalInView" || name == "ui.setModViewState" ||
+        name == "ui.getDeveloperSnapshot" || name == "ui.manageModRuntime" || name == "ui.reloadModViews" || name == "ui.exportHudMod" || name == "ui.manageDiagnosticSample" || name == "ui.clearBridgeLog" || name == "ui.evalInView" || name == "ui.setModViewState" || name == "ui.recoverInputState" ||
+        name == "ui.manageCaches" || name == "ui.inspectForm" || name == "ui.getRuntimeLogTail" ||
         name == "ui.playSound" || name == "ui.projectWorldAnchors" || name == "ui.setSpatialPlacement" || name == "ui.toggleDomInspector" || name == "ui.interopCall";
 }
 
@@ -6088,6 +6456,7 @@ NativeTaskPriority PageBridgeTaskPriority(std::string_view name) noexcept
 {
     if (name == "ui.pageReady" || name == "ui.close" || name == "ui.setCursor" ||
         name == "ui.setVisible" || name == "ui.focus" || name == "ui.setInputScope" ||
+        name == "ui.recoverInputState" ||
         name == "game.itemAction" || name == "game.renameItem" ||
         name == "game.barterTransaction" || name == "game.containerTransfer" ||
         name == "game.equipSpell" || name == "game.renameSpell" ||
@@ -6100,7 +6469,8 @@ NativeTaskPriority PageBridgeTaskPriority(std::string_view name) noexcept
     }
     if (name == "game.getItemThumbnail" || name == "game.getActorThumbnail" ||
         name == "ui.getDeveloperSnapshot" || name == "ui.getPerformanceSnapshot" ||
-        name == "ui.exportHudMod" || name == "ui.manageDiagnosticSample") {
+        name == "ui.exportHudMod" || name == "ui.manageDiagnosticSample" ||
+        name == "ui.manageCaches" || name == "ui.inspectForm" || name == "ui.getRuntimeLogTail") {
         return NativeTaskPriority::Background;
     }
     return NativeTaskPriority::Normal;
@@ -6514,6 +6884,246 @@ void StartBackgroundModAuditAsync(bool force)
     }
 }
 
+std::string InputContextName(RE::ControlMap::InputContextID ctx)
+{
+    using ID = RE::UserEvents::INPUT_CONTEXT_ID;
+    switch (ctx) {
+    case ID::kGameplay: return "Gameplay";
+    case ID::kMenuMode: return "MenuMode";
+    case ID::kConsole: return "Console";
+    case ID::kItemMenu: return "ItemMenu";
+    case ID::kInventory: return "Inventory";
+    case ID::kDebugText: return "DebugText";
+    case ID::kFavorites: return "Favorites";
+    case ID::kMap: return "Map";
+    case ID::kStats: return "Stats";
+    case ID::kCursor: return "Cursor";
+    case ID::kBook: return "Book";
+    case ID::kDebugOverlay: return "DebugOverlay";
+    case ID::kJournal: return "Journal";
+    case ID::kTFCMode: return "TFCMode";
+    case ID::kMapDebug: return "MapDebug";
+    case ID::kLockpicking: return "Lockpicking";
+#ifdef ENABLE_SKYRIM_AE
+    case ID::kMarketplace: return "Marketplace";
+#endif
+    case ID::kFavor: return "Favor";
+    default: return "Context#" + std::to_string(static_cast<std::uint32_t>(ctx));
+    }
+}
+
+std::string CameraStateName(RE::CameraState state)
+{
+    if (REL::Module::IsVR()) {
+        switch (state) {
+        case RE::CameraStates::kFirstPerson: return "FirstPerson";
+        case RE::CameraStates::kAutoVanity: return "AutoVanity";
+        case RE::CameraStates::kVATS: return "VATS";
+        case RE::CameraStates::kFree: return "Free";
+        case RE::CameraStates::kIronSights: return "IronSights";
+        case RE::CameraStates::kFurniture: return "Furniture";
+        case RE::CameraStates::kPCTransition: return "PCTransition";
+        case RE::CameraStates::kTween: return "Tween";
+        case RE::CameraStates::kAnimated: return "Animated";
+        case RE::CameraStates::kVR: return "VR";
+        case RE::CameraStates::kVRThirdPerson: return "ThirdPerson";
+        case RE::CameraStates::kVRMount: return "Mount";
+        case RE::CameraStates::kVRBleedout: return "Bleedout";
+        case RE::CameraStates::kVRDragon: return "Dragon";
+        default: return "State#" + std::to_string(static_cast<std::uint32_t>(state));
+        }
+    }
+    switch (state) {
+    case RE::CameraStates::kFirstPerson: return "FirstPerson";
+    case RE::CameraStates::kAutoVanity: return "AutoVanity";
+    case RE::CameraStates::kVATS: return "VATS";
+    case RE::CameraStates::kFree: return "Free";
+    case RE::CameraStates::kIronSights: return "IronSights";
+    case RE::CameraStates::kFurniture: return "Furniture";
+    case RE::CameraStates::kPCTransition: return "PCTransition";
+    case RE::CameraStates::kTween: return "Tween";
+    case RE::CameraStates::kAnimated: return "Animated";
+    case RE::CameraStates::kThirdPerson: return "ThirdPerson";
+    case RE::CameraStates::kMount: return "Mount";
+    case RE::CameraStates::kBleedout: return "Bleedout";
+    case RE::CameraStates::kDragon: return "Dragon";
+    default: return "State#" + std::to_string(static_cast<std::uint32_t>(state));
+    }
+}
+
+const char* ActiveMenuReplacementName() noexcept
+{
+    if (g_inventory_replacement_active) return "inventory";
+    if (g_barter_replacement_active) return "barter";
+    if (g_magic_replacement_active) return "magic";
+    if (g_favorites_replacement_active) return "favorites";
+    if (g_container_replacement_active) return "container";
+    if (g_mannequin_replacement_active) return "mannequin";
+    if (g_loot_replacement_active) return "loot";
+    if (g_pickpocket_replacement_active) return "pickpocket";
+    if (g_blacksmith_replacement_active) return "blacksmith";
+    if (g_enchanting_replacement_active) return "enchanting";
+    if (g_alchemy_replacement_active) return "alchemy";
+    if (g_book_replacement_active) return "book";
+    return "none";
+}
+
+nlohmann::json BuildSkyrimDiagnosticsJson()
+{
+    auto* ui = RE::UI::GetSingleton();
+    auto* cm = RE::ControlMap::GetSingleton();
+    auto* cam = RE::PlayerCamera::GetSingleton();
+    auto* pc = RE::PlayerControls::GetSingleton();
+    auto* inv3d = RE::Inventory3DManager::GetSingleton();
+
+    auto open_menus = nlohmann::json::array();
+    if (ui != nullptr) {
+        for (const auto& menu : ui->menuStack) {
+            if (!menu) continue;
+            std::string menu_name = "Unnamed";
+            for (const auto& [name_key, entry] : ui->menuMap) {
+                if (entry.menu.get() == menu.get()) {
+                    menu_name = name_key.c_str() ? name_key.c_str() : "Unnamed";
+                    break;
+                }
+            }
+            open_menus.push_back({
+                { "name", std::move(menu_name) },
+                { "depth", static_cast<int>(menu->depthPriority) },
+                { "pausesGame", menu->PausesGame() },
+                { "modal", menu->Modal() },
+                { "usesCursor", menu->UsesCursor() },
+                { "usesMenuContext", menu->UsesMenuContext() },
+                { "inventoryItemMenu", menu->InventoryItemMenu() }
+            });
+        }
+    }
+
+    auto context_stack = nlohmann::json::array();
+    nlohmann::json controls_json{
+        { "wheelZoom", false },
+        { "povSwitch", false },
+        { "movement", false },
+        { "looking", false },
+        { "activate", false },
+        { "fighting", false },
+        { "menu", false },
+        { "ignoreKeyboardMouse", false },
+        { "textEntryCount", 0 }
+    };
+    if (cm != nullptr) {
+        const auto& cm_rt = cm->GetRuntimeData();
+        for (const auto ctx : cm_rt.contextPriorityStack) {
+            context_stack.push_back(InputContextName(ctx));
+        }
+        controls_json = {
+            { "wheelZoom", cm->IsWheelZoomControlsEnabled() },
+            { "povSwitch", cm->IsPOVSwitchControlsEnabled() },
+            { "movement", cm->IsMovementControlsEnabled() },
+            { "looking", cm->IsLookingControlsEnabled() },
+            { "activate", cm->IsActivateControlsEnabled() },
+            { "fighting", cm->IsFightingControlsEnabled() },
+            { "menu", cm->IsMenuControlsEnabled() },
+            { "ignoreKeyboardMouse", cm_rt.ignoreKeyboardMouse },
+            { "textEntryCount", static_cast<int>(cm_rt.textEntryCount) }
+        };
+    }
+
+    nlohmann::json camera_json{
+        { "state", "Unavailable" },
+        { "worldFov", 0.0 },
+        { "firstPersonFov", 0.0 },
+        { "isFirstPerson", false },
+        { "isThirdPerson", false },
+        { "isFreeCamera", false }
+    };
+    if (cam != nullptr) {
+        const auto& cam_rt2 = cam->GetRuntimeData2();
+        camera_json = {
+            { "state", cam->currentState ? CameraStateName(cam->currentState->id) : std::string("None") },
+            { "worldFov", cam_rt2.worldFOV },
+            { "firstPersonFov", cam_rt2.firstPersonFOV },
+            { "isFirstPerson", cam->IsInFirstPerson() },
+            { "isThirdPerson", cam->IsInThirdPerson() },
+            { "isFreeCamera", cam->IsInFreeCameraMode() }
+        };
+    }
+
+    nlohmann::json pc_json{
+        { "setupHeldStatesForRelease", false },
+        { "fovSlideMode", false },
+        { "autoMove", false },
+        { "blockPlayerInput", false },
+        { "activateHeld", false },
+        { "togglePovHeld", false },
+        { "attackBlockHeld", false },
+        { "suppressedMouseMask", g_suppressed_mouse_buttons }
+    };
+    if (pc != nullptr) {
+        bool blocked_player_input = false;
+#ifndef EXCLUSIVE_SKYRIM_VR
+        if (!REL::Module::IsVR()) {
+            blocked_player_input = pc->blockPlayerInput;
+        }
+#endif
+        pc_json = {
+            { "setupHeldStatesForRelease", pc->data.setupHeldStatesForRelease },
+            { "fovSlideMode", pc->data.fovSlideMode },
+            { "autoMove", pc->data.autoMove },
+            { "blockPlayerInput", blocked_player_input },
+            { "activateHeld", pc->activateHandler != nullptr &&
+                (pc->activateHandler->heldStateActive || pc->activateHandler->triggerReleaseEvent) },
+            { "togglePovHeld", pc->togglePOVHandler != nullptr &&
+                (pc->togglePOVHandler->heldStateActive || pc->togglePOVHandler->triggerReleaseEvent) },
+            { "attackBlockHeld", pc->attackBlockHandler != nullptr &&
+                (pc->attackBlockHandler->heldStateActive || pc->attackBlockHandler->triggerReleaseEvent) },
+            { "suppressedMouseMask", g_suppressed_mouse_buttons }
+        };
+    }
+
+    nlohmann::json inv3d_json{
+        { "enableUserInput", true },
+        { "startedZoom", false },
+        { "zoomProgress", 0.0F },
+        { "hasLoadTask", false },
+        { "loadedModelCount", 0 },
+        { "locked", false }
+    };
+    if (inv3d != nullptr) {
+        const auto serialize_inv3d = [](const auto& rt) {
+            const auto loaded_count = static_cast<std::uint32_t>(rt.loadedModels.size());
+            const bool has_load_task = rt.loadTask != nullptr;
+            const bool locked = rt.startedZoom || rt.zoomProgress > 0.001F || loaded_count > 0U || has_load_task;
+            return nlohmann::json{
+                { "enableUserInput", rt.enableUserInput },
+                { "startedZoom", rt.startedZoom },
+                { "zoomProgress", rt.zoomProgress },
+                { "hasLoadTask", has_load_task },
+                { "loadedModelCount", loaded_count },
+                { "locked", locked }
+            };
+        };
+        inv3d_json = REL::Module::IsVR()
+            ? serialize_inv3d(inv3d->GetVRRuntimeData())
+            : serialize_inv3d(inv3d->GetRuntimeData());
+    }
+
+    return nlohmann::json{
+        { "gameSessionActive", g_game_session_active.load(std::memory_order_relaxed) },
+        { "gamePaused", ui != nullptr ? ui->GameIsPaused() : false },
+        { "modalMenuOpen", ui != nullptr ? IsModalOrBlockingMenuOpen(ui) : g_modal_menu_open },
+        { "hasInteractiveView", HasVisibleInteractiveView() },
+        { "worldPausedBySkyUltra", g_skyultra_world_paused },
+        { "activeReplacement", ActiveMenuReplacementName() },
+        { "openMenus", std::move(open_menus) },
+        { "inputContextStack", std::move(context_stack) },
+        { "controls", std::move(controls_json) },
+        { "camera", std::move(camera_json) },
+        { "playerControls", std::move(pc_json) },
+        { "inventory3d", std::move(inv3d_json) }
+    };
+}
+
 std::string BuildDeveloperSnapshotJson(bool force_audit = false)
 {
     PROCESS_MEMORY_COUNTERS_EX pmc{};
@@ -6742,6 +7352,59 @@ std::string BuildDeveloperSnapshotJson(bool force_audit = false)
         mods_json.push_back(merge_audit_item(fallback));
     }
 
+    auto subscriptions_json = nlohmann::json::array();
+    {
+        const std::scoped_lock sub_lock(g_game_subscriptions_mutex);
+        for (const auto& [sub_handle, sub] : g_game_subscriptions) {
+            const auto v_id = NativeManagerViewId(sub_handle).value_or(0);
+            subscriptions_json.push_back({
+                { "handle", sub_handle },
+                { "viewId", v_id },
+                { "modId", ModIdForViewHandle(sub_handle) },
+                { "scope", sub.compact ? "hud" : "full" },
+                { "intervalMs", sub.interval_ms },
+                { "topics", sub.topics },
+                { "lastSequence", sub.last_sequence },
+                { "needsCatchup", sub.needs_catchup }
+            });
+        }
+    }
+
+    auto mod_hotkeys_json = nlohmann::json::array();
+    for (const auto& [mod_id, binding] : g_mod_hotkeys) {
+        mod_hotkeys_json.push_back({
+            { "modId", mod_id },
+            { "keyboard", binding.keyboard },
+            { "gamepad", binding.gamepad },
+            { "vr", binding.vr }
+        });
+    }
+    const auto hotkeys_json = nlohmann::json{
+        { "menu", HotkeyBindingJson(g_skyultra_hotkey) },
+        { "virtualKeyboard", HotkeyBindingJson(g_keyboard_hotkey) },
+        { "mods", std::move(mod_hotkeys_json) }
+    };
+
+    const auto cache_inv = skyultra::GetPreviewCacheInventory(false);
+    const auto thumb_tel = skyultra::GetFrameTraceSnapshot().thumbnails;
+    const auto caches_json = nlohmann::json{
+        { "itemRamEntries", cache_inv.item_ram_entries },
+        { "actorRamEntries", cache_inv.actor_ram_entries },
+        { "activePreviewStages", cache_inv.active_preview_stages },
+        { "pendingExports", cache_inv.pending_exports },
+        { "pendingWorkers", cache_inv.pending_workers },
+        { "diskScanned", cache_inv.disk_scanned },
+        { "itemDiskFiles", cache_inv.item_disk_files },
+        { "itemDiskBytes", cache_inv.item_disk_bytes },
+        { "actorDiskFiles", cache_inv.actor_disk_files },
+        { "actorDiskBytes", cache_inv.actor_disk_bytes },
+        { "memoryHits", thumb_tel.memory_hits },
+        { "diskHits", thumb_tel.disk_hits },
+        { "urlHits", thumb_tel.url_hits },
+        { "gpuCaptures", thumb_tel.gpu_captures },
+        { "avx2Active", thumb_tel.avx2_active }
+    };
+
     return nlohmann::json{
         { "available", true },
         { "capturedAtMs", std::round(DevDiagnosticsNowMs() * 10.0) / 10.0 },
@@ -6759,7 +7422,11 @@ std::string BuildDeveloperSnapshotJson(bool force_audit = false)
         { "activeSubscriptionCount", g_active_game_subscription_count.load(std::memory_order_relaxed) },
         { "views", std::move(views_json) },
         { "mods", std::move(mods_json) },
-        { "bridgeLog", std::move(bridge_json) }
+        { "bridgeLog", std::move(bridge_json) },
+        { "skyrimState", BuildSkyrimDiagnosticsJson() },
+        { "subscriptions", std::move(subscriptions_json) },
+        { "hotkeys", std::move(hotkeys_json) },
+        { "caches", std::move(caches_json) }
     }.dump();
 }
 
@@ -7847,6 +8514,436 @@ std::string HandleModRuntimeControl(const nlohmann::json& input)
 }
 
 
+std::string HandleRecoverInputStateJson(const nlohmann::json& params)
+{
+    const bool restore_camera_controls = params.is_object() && params.value("restoreCameraControls", false);
+    std::vector<std::string> actions;
+    RestoreGameplayInputStateAfterOverlayClose(true, restore_camera_controls, &actions);
+    const std::string summary = actions.empty()
+        ? "Verified gameplay input, ControlMap stack, PlayerControls, and Inventory3DManager state (no stuck flags found)."
+        : ("Recovered gameplay input state (" + std::to_string(actions.size()) + " action(s) applied).");
+    return nlohmann::json{
+        { "recovered", true },
+        { "actions", std::move(actions) },
+        { "message", summary },
+        { "skyrimState", BuildSkyrimDiagnosticsJson() }
+    }.dump();
+}
+
+nlohmann::json BuildCacheInventoryPayloadJson(bool scan_disk)
+{
+    const auto inv = skyultra::GetPreviewCacheInventory(scan_disk);
+    const auto tel = skyultra::GetFrameTraceSnapshot().thumbnails;
+    return nlohmann::json{
+        { "itemRamEntries", inv.item_ram_entries },
+        { "actorRamEntries", inv.actor_ram_entries },
+        { "activePreviewStages", inv.active_preview_stages },
+        { "pendingExports", inv.pending_exports },
+        { "pendingWorkers", inv.pending_workers },
+        { "diskScanned", inv.disk_scanned },
+        { "itemDiskFiles", inv.item_disk_files },
+        { "itemDiskBytes", inv.item_disk_bytes },
+        { "actorDiskFiles", inv.actor_disk_files },
+        { "actorDiskBytes", inv.actor_disk_bytes },
+        { "memoryHits", tel.memory_hits },
+        { "diskHits", tel.disk_hits },
+        { "urlHits", tel.url_hits },
+        { "gpuCaptures", tel.gpu_captures },
+        { "avx2Active", tel.avx2_active }
+    };
+}
+
+std::string HandleManageCachesJson(const nlohmann::json& params)
+{
+    const std::string action = params.is_object() ? params.value("action", std::string("inspect")) : std::string("inspect");
+    const bool clear_disk = !params.is_object() || params.value("clearDisk", true);
+    std::size_t removed_count = 0;
+    std::string message;
+    if (action == "clear-item-thumbnails") {
+        removed_count = skyultra::ClearItemThumbnailCaches(clear_disk);
+        message = "Cleared " + std::to_string(removed_count) + " cached item thumbnail(s); visible inventory tiles will recapture cleanly.";
+    } else if (action == "clear-actor-portraits") {
+        removed_count = skyultra::ClearActorThumbnailCaches(clear_disk);
+        message = "Cleared " + std::to_string(removed_count) + " cached actor portrait(s); portraits will recapture on demand.";
+    } else if (action == "invalidate-game-data") {
+        skyultra::InvalidateSharedGameDataCache();
+        PumpGameDataSubscriptions(true);
+        message = "Invalidated shared game-data snapshot cache and pushed a fresh update to active subscribers.";
+    } else {
+        message = "Scanned in-memory and disk thumbnail/portrait caches.";
+    }
+    return nlohmann::json{
+        { "ok", true },
+        { "action", action },
+        { "removedCount", removed_count },
+        { "message", std::move(message) },
+        { "caches", BuildCacheInventoryPayloadJson(true) }
+    }.dump();
+}
+
+std::string LowerAsciiCopy(std::string_view text)
+{
+    std::string out(text);
+    for (char& ch : out) {
+        if (ch >= 'A' && ch <= 'Z') {
+            ch = static_cast<char>(ch - 'A' + 'a');
+        }
+    }
+    return out;
+}
+
+std::string FormatFormIdHex(std::uint32_t form_id)
+{
+    char buf[16]{};
+    std::snprintf(buf, sizeof(buf), "0x%08X", form_id);
+    return std::string(buf);
+}
+
+nlohmann::json SerializeInspectedFormJson(RE::TESForm* form)
+{
+    if (form == nullptr) {
+        return nullptr;
+    }
+    const std::uint32_t form_id = form->GetFormID();
+    const char* raw_name = form->GetName();
+    const std::string display_name = (raw_name != nullptr && raw_name[0] != '\0') ? std::string(raw_name) : std::string();
+    const char* raw_edid = form->GetFormEditorID();
+    const std::string editor_id = (raw_edid != nullptr && raw_edid[0] != '\0') ? std::string(raw_edid) : std::string();
+    const auto form_type_sv = RE::FormTypeToString(form->GetFormType());
+    const auto* source_file = form->GetFile(0);
+    const auto* override_file = form->GetFile(-1);
+    const std::string source_plugin = (source_file != nullptr && !source_file->GetFilename().empty())
+        ? std::string(source_file->GetFilename())
+        : std::string(form->IsDynamicForm() ? "Dynamic (Runtime/Save)" : "Engine/Unknown");
+    const std::string override_plugin = (override_file != nullptr && !override_file->GetFilename().empty())
+        ? std::string(override_file->GetFilename())
+        : source_plugin;
+
+    std::string model_path;
+    if (auto* armor = form->As<RE::TESObjectARMO>()) {
+        for (const auto& ground : armor->worldModels) {
+            if (const auto* path = ground.GetModel(); path != nullptr && path[0] != '\0') {
+                model_path = path;
+                break;
+            }
+        }
+        if (model_path.empty()) {
+            for (const auto* addon : armor->armorAddons) {
+                if (addon == nullptr) continue;
+                for (const auto& biped : addon->bipedModels) {
+                    if (const auto* path = biped.GetModel(); path != nullptr && path[0] != '\0') {
+                        model_path = path;
+                        break;
+                    }
+                }
+                if (!model_path.empty()) break;
+            }
+        }
+    } else if (const auto* model = skyrim_cast<const RE::TESModel*>(form)) {
+        if (const auto* path = model->GetModel(); path != nullptr && path[0] != '\0') {
+            model_path = path;
+        }
+    }
+
+    auto keywords_json = nlohmann::json::array();
+    if (const auto* kw_form = form->As<RE::BGSKeywordForm>()) {
+        for (const auto* kw : kw_form->GetKeywords()) {
+            if (kw == nullptr) continue;
+            const char* kw_id = kw->GetFormEditorID();
+            if (kw_id != nullptr && kw_id[0] != '\0') {
+                keywords_json.push_back(kw_id);
+            } else {
+                keywords_json.push_back(FormatFormIdHex(kw->GetFormID()));
+            }
+            if (keywords_json.size() >= 32U) break;
+        }
+    }
+
+    nlohmann::json result{
+        { "formId", FormatFormIdHex(form_id) },
+        { "formIdDec", form_id },
+        { "formType", std::string(form_type_sv) },
+        { "name", display_name },
+        { "editorId", editor_id },
+        { "sourcePlugin", source_plugin },
+        { "lastOverridePlugin", override_plugin },
+        { "isDynamic", form->IsDynamicForm() },
+        { "isLight", source_file != nullptr && source_file->IsLight() },
+        { "value", std::max<std::int32_t>(0, form->GetGoldValue()) },
+        { "weight", std::round(std::max(0.0F, form->GetWeight()) * 100.0F) / 100.0F },
+        { "modelPath", model_path },
+        { "keywords", std::move(keywords_json) }
+    };
+
+    if (auto* armor = form->As<RE::TESObjectARMO>()) {
+        result["armor"] = {
+            { "armorRating", std::round(armor->GetArmorRating() * 10.0F) / 10.0F },
+            { "bipedSlotsMask", static_cast<std::uint32_t>(armor->GetSlotMask().underlying()) },
+            { "isShield", armor->IsShield() }
+        };
+    }
+    if (const auto* weap = form->As<RE::TESObjectWEAP>()) {
+        result["weapon"] = {
+            { "attackDamage", static_cast<int>(weap->GetAttackDamage()) },
+            { "isBow", weap->IsBow() },
+            { "isCrossbow", weap->IsCrossbow() }
+        };
+    }
+    if (const auto* actor = form->As<RE::Actor>()) {
+        const auto* race = actor->GetRace();
+        const auto* cell = actor->GetParentCell();
+        const auto pos = actor->GetPosition();
+        result["actor"] = {
+            { "race", race != nullptr && race->GetName() ? std::string(race->GetName()) : std::string("Unknown") },
+            { "level", static_cast<int>(actor->GetLevel()) },
+            { "cell", cell != nullptr && cell->GetName() ? std::string(cell->GetName()) : std::string("Exterior/Wilderness") },
+            { "x", std::round(pos.x * 10.0F) / 10.0F },
+            { "y", std::round(pos.y * 10.0F) / 10.0F },
+            { "z", std::round(pos.z * 10.0F) / 10.0F }
+        };
+    }
+    return result;
+}
+
+std::string HandleInspectFormJson(const nlohmann::json& params)
+{
+    std::string query = params.is_object() ? params.value("query", std::string()) : std::string();
+    while (!query.empty() && std::isspace(static_cast<unsigned char>(query.front()))) query.erase(query.begin());
+    while (!query.empty() && std::isspace(static_cast<unsigned char>(query.back()))) query.pop_back();
+    if (query.empty()) {
+        return nlohmann::json{
+            { "found", false },
+            { "query", "" },
+            { "message", "Enter a hex/decimal FormID (e.g. 0x14, 0x5ACE4) or item/NPC/spell name." }
+        }.dump();
+    }
+
+    std::uint32_t parsed_id = 0;
+    bool parsed_numeric = false;
+    {
+        std::string_view sv(query);
+        int radix = 10;
+        if (sv.starts_with("0x") || sv.starts_with("0X")) {
+            sv.remove_prefix(2);
+            radix = 16;
+        } else if (std::any_of(sv.begin(), sv.end(), [](unsigned char c) {
+                       return (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+                   }) &&
+                   std::all_of(sv.begin(), sv.end(), [](unsigned char c) {
+                       return std::isxdigit(c) != 0;
+                   })) {
+            radix = 16;
+        }
+        if (!sv.empty()) {
+            const auto res = std::from_chars(sv.data(), sv.data() + sv.size(), parsed_id, radix);
+            parsed_numeric = (res.ec == std::errc{} && res.ptr == sv.data() + sv.size() && parsed_id != 0);
+        }
+    }
+
+    if (parsed_numeric) {
+        auto* form = RE::TESForm::LookupByID(parsed_id);
+        if (form == nullptr) {
+            return nlohmann::json{
+                { "found", false },
+                { "query", query },
+                { "message", "No loaded TESForm found for ID " + FormatFormIdHex(parsed_id) + "." }
+            }.dump();
+        }
+        return nlohmann::json{
+            { "found", true },
+            { "query", query },
+            { "form", SerializeInspectedFormJson(form) }
+        }.dump();
+    }
+
+    const std::string needle = LowerAsciiCopy(query);
+    std::vector<RE::TESForm*> matched_forms;
+    std::unordered_set<std::uint32_t> seen_ids;
+    const auto consider = [&](RE::TESForm* f) {
+        if (f == nullptr || seen_ids.contains(f->GetFormID())) return;
+        const char* rn = f->GetName();
+        const char* re_id = f->GetFormEditorID();
+        const std::string ln = rn != nullptr ? LowerAsciiCopy(rn) : std::string();
+        const std::string le = re_id != nullptr ? LowerAsciiCopy(re_id) : std::string();
+        if (ln.find(needle) != std::string::npos || le.find(needle) != std::string::npos) {
+            seen_ids.insert(f->GetFormID());
+            matched_forms.push_back(f);
+        }
+    };
+
+    if (auto* player = RE::PlayerCharacter::GetSingleton()) {
+        consider(player);
+        if (auto* changes = player->GetInventoryChanges(); changes != nullptr && changes->entryList != nullptr) {
+            for (const auto* entry : *changes->entryList) {
+                if (entry != nullptr && entry->object != nullptr) {
+                    consider(entry->object);
+                }
+            }
+        }
+        for (const auto* spell : player->GetActorRuntimeData().addedSpells) {
+            consider(const_cast<RE::SpellItem*>(spell));
+        }
+    }
+    if (auto* lists = RE::ProcessLists::GetSingleton()) {
+        lists->ForAllActors([&](RE::Actor* actor) {
+            if (matched_forms.size() >= 25U) {
+                return RE::BSContainer::ForEachResult::kStop;
+            }
+            consider(actor);
+            return RE::BSContainer::ForEachResult::kContinue;
+        });
+    }
+
+    if (matched_forms.empty()) {
+        return nlohmann::json{
+            { "found", false },
+            { "query", query },
+            { "message", "No matching loaded form found in player inventory, spells, or nearby actors for '" + query + "'." }
+        }.dump();
+    }
+
+    std::sort(matched_forms.begin(), matched_forms.end(), [&](RE::TESForm* a, RE::TESForm* b) {
+        const std::string an = a->GetName() ? LowerAsciiCopy(a->GetName()) : std::string();
+        const std::string bn = b->GetName() ? LowerAsciiCopy(b->GetName()) : std::string();
+        const bool a_exact = (an == needle);
+        const bool b_exact = (bn == needle);
+        if (a_exact != b_exact) return a_exact;
+        return an < bn;
+    });
+
+    auto matches_json = nlohmann::json::array();
+    for (std::size_t i = 0; i < std::min<std::size_t>(matched_forms.size(), 15U); ++i) {
+        RE::TESForm* f = matched_forms[i];
+        matches_json.push_back({
+            { "formId", FormatFormIdHex(f->GetFormID()) },
+            { "formType", std::string(RE::FormTypeToString(f->GetFormType())) },
+            { "name", f->GetName() ? std::string(f->GetName()) : std::string("(Unnamed)") },
+            { "editorId", f->GetFormEditorID() ? std::string(f->GetFormEditorID()) : std::string() }
+        });
+    }
+
+    return nlohmann::json{
+        { "found", true },
+        { "query", query },
+        { "matches", std::move(matches_json) },
+        { "form", SerializeInspectedFormJson(matched_forms.front()) }
+    }.dump();
+}
+
+std::string HandleRuntimeLogTailJson(const nlohmann::json& params)
+{
+    const std::size_t max_lines = params.is_object()
+        ? static_cast<std::size_t>(std::clamp(params.value("maxLines", 120), 10, 400))
+        : 120U;
+    const std::string level = params.is_object() ? LowerAsciiCopy(params.value("level", std::string("all"))) : std::string("all");
+    const std::string query = params.is_object() ? LowerAsciiCopy(params.value("query", std::string())) : std::string();
+
+    const auto log_dir = SKSE::log::log_directory();
+    if (!log_dir.has_value()) {
+        return nlohmann::json{
+            { "available", false },
+            { "path", "" },
+            { "fileBytes", 0 },
+            { "totalTailLines", 0 },
+            { "lines", nlohmann::json::array() },
+            { "message", "SKSE log directory is unavailable." }
+        }.dump();
+    }
+
+    const auto log_path = *log_dir / L"SkyUltra.log";
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(log_path, ec) || ec) {
+        const auto utf8 = log_path.u8string();
+        return nlohmann::json{
+            { "available", false },
+            { "path", std::string(reinterpret_cast<const char*>(utf8.data()), utf8.size()) },
+            { "fileBytes", 0 },
+            { "totalTailLines", 0 },
+            { "lines", nlohmann::json::array() },
+            { "message", "SkyUltra.log has not been created yet." }
+        }.dump();
+    }
+
+    const auto file_size = std::filesystem::file_size(log_path, ec);
+    const std::size_t read_cap = 65536U;
+    const std::uint64_t offset = (!ec && file_size > read_cap) ? (file_size - read_cap) : 0ULL;
+    const std::size_t to_read = !ec ? static_cast<std::size_t>(std::min<std::uint64_t>(file_size, read_cap)) : 0U;
+
+    std::ifstream in(log_path, std::ios::binary);
+    if (!in) {
+        return nlohmann::json{
+            { "available", false },
+            { "path", "" },
+            { "fileBytes", file_size },
+            { "totalTailLines", 0 },
+            { "lines", nlohmann::json::array() },
+            { "message", "Unable to open SkyUltra.log for reading." }
+        }.dump();
+    }
+    if (offset > 0ULL) {
+        in.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+    }
+    std::string chunk(to_read, '\0');
+    in.read(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+    chunk.resize(static_cast<std::size_t>(std::max<std::streamsize>(0, in.gcount())));
+
+    std::vector<std::string> raw_lines;
+    std::size_t start_pos = 0;
+    if (offset > 0ULL) {
+        const auto first_nl = chunk.find('\n');
+        if (first_nl != std::string::npos) {
+            start_pos = first_nl + 1U;
+        }
+    }
+    while (start_pos < chunk.size()) {
+        auto end_pos = chunk.find('\n', start_pos);
+        if (end_pos == std::string::npos) {
+            end_pos = chunk.size();
+        }
+        std::string line = chunk.substr(start_pos, end_pos - start_pos);
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        if (!line.empty()) {
+            raw_lines.push_back(std::move(line));
+        }
+        start_pos = end_pos + 1U;
+    }
+
+    std::vector<std::string> filtered;
+    for (const auto& line : raw_lines) {
+        const std::string lower = LowerAsciiCopy(line);
+        if (level == "error" &&
+            lower.find("[error]") == std::string::npos &&
+            lower.find("[critical]") == std::string::npos) {
+            continue;
+        }
+        if (level == "warn" &&
+            lower.find("[warning]") == std::string::npos &&
+            lower.find("[error]") == std::string::npos &&
+            lower.find("[critical]") == std::string::npos) {
+            continue;
+        }
+        if (!query.empty() && lower.find(query) == std::string::npos) {
+            continue;
+        }
+        filtered.push_back(line);
+    }
+    const std::size_t total_filtered = filtered.size();
+    if (filtered.size() > max_lines) {
+        filtered.erase(filtered.begin(), filtered.end() - static_cast<std::ptrdiff_t>(max_lines));
+    }
+
+    const auto utf8 = log_path.u8string();
+    return nlohmann::json{
+        { "available", true },
+        { "path", std::string(reinterpret_cast<const char*>(utf8.data()), utf8.size()) },
+        { "fileBytes", file_size },
+        { "totalTailLines", total_filtered },
+        { "lines", std::move(filtered) }
+    }.dump();
+}
+
 bool HandleHostUiRequest(SkyUltraViewHandle handle, const skyultra::PageBridgeMessage& message)
 {
     const auto reply = [&](const std::string& payload) {
@@ -7920,6 +9017,26 @@ bool HandleHostUiRequest(SkyUltraViewHandle handle, const skyultra::PageBridgeMe
     if (message.name == "ui.evalInView") {
         if (message.view_id != g_menu_view_id) { reject_non_menu(); return true; }
         reply(HandleEvalInViewJson(nlohmann::json::parse(message.payload_json, nullptr, false)));
+        return true;
+    }
+    if (message.name == "ui.recoverInputState") {
+        if (message.view_id != g_menu_view_id) { reject_non_menu(); return true; }
+        reply(HandleRecoverInputStateJson(nlohmann::json::parse(message.payload_json, nullptr, false)));
+        return true;
+    }
+    if (message.name == "ui.manageCaches") {
+        if (message.view_id != g_menu_view_id) { reject_non_menu(); return true; }
+        reply(HandleManageCachesJson(nlohmann::json::parse(message.payload_json, nullptr, false)));
+        return true;
+    }
+    if (message.name == "ui.inspectForm") {
+        if (message.view_id != g_menu_view_id) { reject_non_menu(); return true; }
+        reply(HandleInspectFormJson(nlohmann::json::parse(message.payload_json, nullptr, false)));
+        return true;
+    }
+    if (message.name == "ui.getRuntimeLogTail") {
+        if (message.view_id != g_menu_view_id) { reject_non_menu(); return true; }
+        reply(HandleRuntimeLogTailJson(nlohmann::json::parse(message.payload_json, nullptr, false)));
         return true;
     }
     if(message.name=="ui.setCursor"){

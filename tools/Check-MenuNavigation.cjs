@@ -404,10 +404,21 @@ async function main() {
   assert.ok(papyrusSrc.includes('ReadAlchemySnapshot') && papyrusSrc.includes('PerformAlchemyCraft') && papyrusSrc.includes('PerformEatIngredient') && papyrusSrc.includes('CaptureActiveAlchemyStation'), 'Papyrus.cpp must implement native Alchemy Lab endpoints');
   assert.ok(papyrusSrc.includes('"ingredientEffects"') && papyrusSrc.includes('"knownEffectCount"') && papyrusSrc.includes('"totalEffectCount"'), 'Papyrus.cpp must serialize ingredientEffects and learned counts in PlayerItemJson');
   assert.ok(papyrusSrc.includes('IsLiveInventoryForm') && papyrusSrc.includes('created_mgr->IncrementRef(potion_item)') && !papyrusSrc.includes('created_potion.reset(ret_poison)'), 'Papyrus.cpp must retain BGSCreatedObjectManager lifetime on brewed AlchemyItem forms and validate dynamic inventory forms');
+  assert.ok(papyrusSrc.includes('++g_virtual_crafting_proxy.generation;'), 'Papyrus.cpp must advance crafting proxy generation when clearing proxy');
+  const actorPreviewSrc = read('src/render/ActorPreview.cpp');
+  assert.ok(actorPreviewSrc.includes('ComputeItemThumbnailFraming') && actorPreviewSrc.includes('AutoFrameItemThumbnailBgra') && actorPreviewSrc.includes('ignore_world_fade') && actorPreviewSrc.includes('TESObjectBOOK') && actorPreviewSrc.includes('TESObjectWEAP') && actorPreviewSrc.includes('TESObjectARMO') && actorPreviewSrc.includes('item_roll') && actorPreviewSrc.includes('"item-v3-"'), 'ActorPreview.cpp must apply per-category thumbnail framing, auto-framing, world-fade isolation, and cache version v3');
   const pluginSrc = read('src/skse/Plugin.cpp');
   assert.ok(pluginSrc.includes('DirectInputScanCodeToVirtualKey'), 'Plugin.cpp must translate extended DirectInput scan codes for ArrowLeft/ArrowRight');
   assert.ok(pluginSrc.includes('skyultra.bookActivate'), 'Plugin.cpp must dispatch mouse Activate presses to standalone Book Reader');
   assert.ok(pluginSrc.includes('g_alchemy_replacement_active') && pluginSrc.includes('OpenSkyUltraAlchemyReplacement') && pluginSrc.includes('alchemyDisplayMode'), 'Plugin.cpp must wire skyultra_alchemy.swf replacement hooks');
+  assert.ok(pluginSrc.includes('RestoreFreeGameplayCameraControls') && pluginSrc.includes('RestoreGameplayInputStateAfterOverlayClose') && pluginSrc.includes('g_suppressed_mouse_buttons') && pluginSrc.includes('RE::BSWin32MouseDevice::Keys::kWheelUp') && pluginSrc.includes('SetMouseRotation(false)') && pluginSrc.includes('BuildSkyrimDiagnosticsJson') && pluginSrc.includes('"ui.recoverInputState"') && pluginSrc.includes('"ui.manageCaches"') && pluginSrc.includes('"ui.inspectForm"') && pluginSrc.includes('"ui.getRuntimeLogTail"'), 'Plugin.cpp must recover gameplay input/mouse-wheel/povSwitch state and expose Skyrim diagnostics, caches, FormID inspector, and log tail');
+
+  const devStudioSrc = read('sdk/ui/src/field/DevStudioPage.tsx');
+  assert.ok(devStudioSrc.includes('recoverSkyUltraInputState') && devStudioSrc.includes('manageSkyUltraCaches') && devStudioSrc.includes('inspectSkyUltraForm') && devStudioSrc.includes('readSkyUltraRuntimeLogTail') && devStudioSrc.includes('detectSkyUltraHotkeyConflicts') && devStudioSrc.includes('summarizeSkyUltraBridgeMethods') && devStudioSrc.includes('generateSkyUltraModScaffold') && devStudioSrc.includes('skyrimState') && devStudioSrc.includes('readWebViewStorageEntries'), 'DevStudioPage must expose Skyrim input/cache/FormID/log diagnostics, hotkey conflict check, method stats, event stream, scaffold generator, and localStorage inspector');
+  const devCssStart = menuCss.indexOf('.dev-skyrim-grid');
+  const devCssEnd = menuCss.indexOf('/* Live HUD Code Editor Studio */', Math.max(0, devCssStart));
+  const devExtraCss = (devCssStart >= 0 && devCssEnd > devCssStart ? menuCss.slice(devCssStart, devCssEnd) : '').replace(/\/\*[\s\S]*?\*\//g, '');
+  assert.ok(devCssStart >= 0 && devCssEnd > devCssStart && !/backdrop-filter|filter\s*:\s*blur|@keyframes/i.test(devExtraCss), 'DevStudio CSS extensions must not use backdrop-filter, filter:blur, or @keyframes');
 
   const settingsSrc = read('sdk/ui/src/field/SettingsPage.tsx');
   assert.ok(settingsSrc.includes('superEnchanting'), 'SettingsPage must expose Super Enchanting toggle');
